@@ -178,7 +178,7 @@ struct ClipRow: View {
             Thumb(image: clip.thumb)
             VStack(alignment: .leading, spacing: 3) {
                 Text(clip.name).lineLimit(1).truncationMode(.middle)
-                Text("\(clip.info.width)×\(clip.info.height), \(Int(clip.duration.rounded())) s").font(.footnote).foregroundStyle(.secondary)
+                Text(verbatim: "\(clip.info.width)×\(clip.info.height), \(Int(clip.duration.rounded())) s").font(.footnote).foregroundStyle(.secondary)
                 if let r = clip.result {
                     Label { Text(r.text) } icon: { Image(systemName: r.ok ? (r.approximate ? "exclamationmark.circle" : "checkmark.circle.fill") : "xmark.circle").foregroundStyle(r.ok && !r.approximate ? Color.green : Color.orange) }
                         .font(.footnote).labelStyle(.titleAndIcon).fixedSize(horizontal: false, vertical: true)
