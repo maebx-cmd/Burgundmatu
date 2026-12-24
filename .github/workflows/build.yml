@@ -55,9 +55,12 @@ jobs:
             grep -q ENDE tc/log.txt 2>/dev/null && break; sleep 1
           done
           cat tc/log.txt; grep -q ENDE tc/log.txt
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: { name: check, path: "tc", retention-days: 1 }
+      - name: Prüfdaten
+        if: always()
+        run: |
+          rm -rf /tmp/p && mkdir /tmp/p && cp tc/log.txt tc/*.png tc/out_* tc/a_soll.mp4 tc/bild.mp4 Burgundmatu.ipa /tmp/p/ 2>/dev/null || true
+          cd /tmp/p && git init -q -b pruefung && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -qm "Prüfdaten" 
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" pruefung
       - name: Release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: gh release create "build-${{ github.run_number }}" Burgundmatu.ipa --title "Burgundmatu ${{ github.run_number }}" --notes "Unsignierte IPA für SideStore/LiveContainer."
