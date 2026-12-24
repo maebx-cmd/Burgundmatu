@@ -1,0 +1,61 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1); sudo xcode-select -s "${X:-/Applications/Xcode.app}"; xcodebuild -version
+      - id: ocv
+        uses: actions/cache@v4
+        with:
+          path: ocv
+          key: ocv-${{ hashFiles('tools/opencv.sh') }}
+      - run: brew install -q xcodegen ldid ninja
+      - if: steps.ocv.outputs.cache-hit != 'true'
+        run: ./tools/opencv.sh > ocv.log 2>&1 || { grep -iE "error" -A4 ocv.log | head -60; tail -30 ocv.log; exit 1; }
+      - run: xcodegen generate
+      - name: Bauen
+        run: |
+          xcodebuild -project Burgundmatu.xcodeproj -scheme Burgundmatu -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CURRENT_PROJECT_VERSION=${{ github.run_number }} build > build.log 2>&1 || true
+          grep -E "error:|Undefined symbols|BUILD (SUCCEEDED|FAILED)" -A4 build.log | head -100
+          grep -q "BUILD SUCCEEDED" build.log
+      - name: IPA
+        run: |
+          APP=build/Build/Products/Release-iphoneos/Burgundmatu.app
+          ldid -S "$APP/Burgundmatu"
+          mkdir -p Payload && cp -R "$APP" Payload/ && zip -qry Burgundmatu.ipa Payload && ls -lh Burgundmatu.ipa
+      - uses: actions/upload-artifact@v4
+        with: { name: Burgundmatu-ipa, path: Burgundmatu.ipa }
+      - name: Simulator bauen
+        run: |
+          xcodebuild -project Burgundmatu.xcodeproj -scheme Burgundmatu -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build > sim.log 2>&1 || { grep -E "error:|Undefined" -A4 sim.log | head -40; exit 1; }
+      - name: Prüflauf
+        timeout-minutes: 25
+        run: |
+          brew install -q ffmpeg; ./tools/testclips.sh "$PWD/tc"
+          ID=$(xcrun simctl list devices available -j | python3 -c "import json,sys;d=json.load(sys.stdin)['devices'];print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')][-1])")
+          xcrun simctl boot $ID; xcrun simctl bootstatus $ID -b >/dev/null
+          xcrun simctl install $ID build/Build/Products/Release-iphonesimulator/Burgundmatu.app
+          SIMCTL_CHILD_TESTDIR="$PWD/tc" xcrun simctl launch $ID at.luyten.burgundmatu
+          for i in $(seq 1 1200); do
+            for s in tc/shot_*; do case "$s" in *.png) ;; *) [ -e "$s" ] && { sleep 2; xcrun simctl io $ID screenshot "$s.png" 2>/dev/null; rm "$s"; };; esac; done
+            grep -q ENDE tc/log.txt 2>/dev/null && break; sleep 1
+          done
+          cat tc/log.txt; grep -q ENDE tc/log.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: check, path: "tc", retention-days: 1 }
+      - name: Release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "build-${{ github.run_number }}" Burgundmatu.ipa --title "Burgundmatu ${{ github.run_number }}" --notes "Unsignierte IPA für SideStore/LiveContainer."

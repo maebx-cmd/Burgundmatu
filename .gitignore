@@ -1,0 +1,11 @@
+ocv/
+ocvsrc/
+ocvbuild/
+build/
+*.xcodeproj
+Info.plist
+tc/
+*.ipa
+Payload/
+*.log
+.DS_Store
