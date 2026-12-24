@@ -107,7 +107,8 @@ Coarse coarseSearch(const Stack& v, double fv, int VW, int VH, const Stack& o, d
     Coarse best; const double zok = 16, zmin = 10;
     for (size_t n = 0; n < plan.size(); ++n) {
         c.check();
-        if (best.z >= zok && ((n < nEarly && n >= fixed.size() * 2) || int(n) - best.n > 5)) break;
+        if (n >= fixed.size() * 2 && best.z >= 2 * zok && best.name != "frei") break;      // eindeutig
+        if (n >= nEarly && best.z >= zok && best.name == "frei" && int(n) - best.n > 5) break; // Nachbargrößen geprüft
         c(double(n) / plan.size(), "Suche Overlay in Zeit und Bild … Variante " + std::to_string(n + 1));
         Coarse r = test(plan[n].p, plan[n].f, plan[n].s);
         if (r.z > best.z) { best = r; best.n = int(n); }
