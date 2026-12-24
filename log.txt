@@ -1,0 +1,9 @@
+a.mp4: Overlay-Video gefunden: 0.0–12.0 s ← Overlay ab 17.4 s (Deckkraft 35 %) |  | 35 s
+  Export 60 s
+hoch.mp4: Overlay-Video gefunden: 0.0–12.0 s ← Overlay ab 30.0 s (Deckkraft 50 %) |  | 57 s
+  Export 58 s
+bild.mp4: Overlay-Bild gefunden (Deckkraft 40 %) |  | 3 s
+  Export 17 s
+loop.mp4: Schleife erkannt: 4.10 s, 3 Durchläufe (Deckkraft 45 %) |  | 15 s
+  Export 17 s
+ENDE
