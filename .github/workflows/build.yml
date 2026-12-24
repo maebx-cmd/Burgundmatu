@@ -3,12 +3,13 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-concurrency: { group: build, cancel-in-progress: true }
+    inputs:
+      runner: { description: Runner, default: macos-26, type: string }
 permissions:
   contents: write
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
