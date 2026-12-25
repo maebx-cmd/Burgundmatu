@@ -450,14 +450,28 @@ static Mat mixTime(const Mat& frame, const Mat o[3], const Mat& mask, int W, int
     for (int it = 0; it < 6; ++it) { r = it ? Mat(sd - d[0] * x[0] - d[1] * x[1] - d[2] * x[2]) : Mat(sd - d[1] * g); double sc = std::sqrt(r.dot(r) / r.total()) * .7 + .2; Mat q = 1 / (1 + r.mul(r) / (sc * sc)); for (int i = 0; i < 3; ++i) { Mat t = q.mul(d[i]); for (int j = i; j < 3; ++j) A(i, j) = A(j, i) = t.dot(d[j]); b[i] = t.dot(sd); } double lam = .02 * A(1, 1) + 1e-6; Matx33d R = A; for (int i = 0; i < 3; ++i) R(i, i) += lam; cv::Vec3d y = R.inv() * (b + cv::Vec3d(0, lam * g, 0)); for (int i = 0; i < 3; ++i) x[i] = std::max(0.0, y[i]); }
     double t = x[0] + x[1] + x[2]; if (t < .3 * g) return o[1]; for (int i = 0; i < 3; ++i) x[i] = x[i] / t < .06 ? 0 : x[i]; t = x[0] + x[1] + x[2]; if (x[1] / t > .94) return o[1]; return Mat(o[0] * (x[0] / t) + o[1] * (x[1] / t) + o[2] * (x[2] / t));
 }
+// Rauschdämpfung für kräftige Standbilder: Was nach dem Abziehen je Stufe nicht stärker schwankt als das gemessene
+// Kompressionsrauschen, ist kein Bildinhalt und darf nicht mitverstärkt werden.
+void measureNoise(const vector<Mat>& fr, Model& m) {
+    int T = int(fr.size()); if (T < 5) return; const double sg[4] = {5, 4, 3, 2.5}; vector<vector<Mat>> E(8, vector<Mat>(T));
+    cv::parallel_for_({0, T}, [&](const cv::Range& g) { for (int t = g.start; t < g.end; ++t) { Mat y; cv::cvtColor(Mat(f32(fr[t]) - m.C), y, cv::COLOR_BGR2YCrCb); vector<Mat> c; cv::split(y, c); Mat low; auto a = bands(c[0], low), b = bands(c[1], low), d = bands(c[2], low); for (int l = 0; l < 4; ++l) { Size hs(std::max(1, a[l].cols / 2), std::max(1, a[l].rows / 2)); E[l][t] = resizeTo(blur(a[l].mul(a[l]), sg[l]), hs); E[4 + l][t] = resizeTo(blur((b[l].mul(b[l]) + d[l].mul(d[l])) * .5, sg[l]), hs); } } });
+    m.noise.assign(8, Mat()); cv::parallel_for_({0, 8}, [&](const cv::Range& g) { for (int k = g.start; k < g.end; ++k) { Mat o(E[k][0].size(), CV_32F); vector<float> v(T); for (int y = 0; y < o.rows; ++y) for (int x = 0; x < o.cols; ++x) { for (int t = 0; t < T; ++t) v[t] = E[k][t].at<float>(y, x); o.at<float>(y, x) = quantile(v, .3); } m.noise[k] = blur(o, 1.5); } });
+}
+static Mat wiener(const Mat& d, const vector<Mat>& noise, float dn) {   // d: Differenz vor dem Verstärken
+    Mat y; cv::cvtColor(d, y, cv::COLOR_BGR2YCrCb); vector<Mat> c; cv::split(y, c); const double sg[4] = {2.5, 2, 1.6, 1.3};
+    for (int k = 0; k < 3; ++k) { Mat low; auto b = bands(c[k], low); Mat r = low; for (int l = 3; l >= 0; --l) { Mat up; cv::pyrUp(r, up, b[l].size()); Mat e = blur(b[l].mul(b[l]), sg[l]), n = resizeTo(noise[(k ? 4 : 0) + l], b[l].size(), cv::INTER_LINEAR); float be = dn * (k ? 6.f : 4.f); for (int i = 0; i < up.rows; ++i) { float *u = up.ptr<float>(i); const float *p = b[l].ptr<float>(i), *q = e.ptr<float>(i), *z = n.ptr<float>(i); for (int x = 0; x < up.cols; ++x) u[x] += p[x] * std::max(0.f, 1 - be * z[x] / (q[x] + 1e-4f)); } r = up; } c[k] = r; }
+    cv::merge(c, y); Mat o; cv::cvtColor(y, o, cv::COLOR_YCrCb2BGR); return o;
+}
 Mat Model::remove(const Mat& frame, int i, float aSet, float strength, float dn) {
     Mat f = f32(frame), out(frame.size(), CV_32FC3), r8;
     if (!C.empty()) {
         if (i >= 0 && i < int(gain.size()) && gain[i] <= 0) return frame.clone();
         float a = std::min(aSet >= 0 ? aSet : alpha, 0.97f);
-        cv::Mat(f - C * strength).convertTo(out, CV_32F, 1 / (1 - a));
+        Mat d = f - C * strength; if (!base.empty() && std::abs(a - alpha) > 1e-3f) d -= base * (a - alpha);   // Helligkeit des Inhalts beibehalten
+        if (!noise.empty() && dn > 0) { float w = dn * std::clamp((1 / (1 - a) - 2) / 3, 0.f, 1.f); if (w > .01f) d = wiener(d, noise, w); }
+        d.convertTo(out, CV_32F, 1 / (1 - a));
         if (dn > 0) { if (edge_.empty()) edge_ = edgeBand(C); out = denoiseF(out, edge_, a, dn); }
-        out.convertTo(r8, CV_8U); return r8;
+        out.convertTo(r8, CV_8U); if (!region.empty()) { Mat z = Mat::zeros(r8.size(), r8.type()); r8(region).copyTo(z(region)); r8 = z; } return r8;
     }
     Mat o = overlayAt(i);
     if (o.empty()) return frame.clone();
@@ -513,7 +527,8 @@ string Model::describe() const {
     if (kind == "schleife") { snprintf(b, sizeof b, "Schleife erkannt: %.2f s, %.0f Durchläufe (", loopS, loops); return b + d + ")"; }
     if (kind == "gemeinsam") { snprintf(b, sizeof b, "Gleiches Overlay in %d Clips erkannt, deckt %.0f %% dieses Clips ab (", clips, coverage * 100); return b + d + ")"; }
     if (kind == "ebenen") return "Nur Näherung: keine Wiederholung gefunden, stehende Teile werden abgeschwächt (" + d + ")";
-    string t = "Standbild erkannt (" + string(kind == "foto" ? "Foto" : "Cartoon") + ", " + d + ")";
+    string t = "Standbild erkannt (" + string(kind == "foto" ? "Foto" : "Cartoon") + ", " + d + (region.empty() ? "" : ", Inhalt nur im Fenster " + std::to_string(region.width) + "×" + std::to_string(region.height)) + ")";
+    if (!unsure && alpha > .8f) t += " – sehr deckend, ohne Overlay-Datei bleibt nur ein grobes Bild.";
     if (unsure) t += " – unsicher. Bewegt sich das Overlay, „Video“ wählen oder die Overlay-Datei angeben.";
     return t;
 }

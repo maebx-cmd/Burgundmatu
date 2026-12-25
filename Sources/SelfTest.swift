@@ -12,7 +12,7 @@ import SwiftUI
         }
         func wait(_ n: String) async { try? "".write(to: d.appendingPathComponent("shot_\(n)"), atomically: true, encoding: .utf8); try? await Task.sleep(for: .seconds(6)) }
         await wait("1_leer")
-        for (clip, ref) in [("a.mp4", "ref.mp4"), ("hoch.mp4", "ref.mp4"), ("bild.mp4", "ref.png"), ("loop.mp4", "")] {
+        for (clip, ref) in [("a.mp4", "ref.mp4"), ("hoch.mp4", "ref.mp4"), ("bild.mp4", "ref.png"), ("fenster.mp4", ""), ("loop.mp4", "")] {
             s.remove(Set(s.clips.map(\.id))); s.reference = nil; s.alert = nil
             do {
                 await s.addClips([try Store.adopt(d.appendingPathComponent(clip))])

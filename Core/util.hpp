@@ -123,6 +123,7 @@ using Tone = cv::Matx<float, 3, 5>;
 Mat applyTone(const Mat& o, const Tone& t);        // 32FC3
 vector<Mat> bands(const Mat& img, Mat& low);
 void measureBands(const string& video, Model& m);
+void measureNoise(const vector<Mat>& frames, Model& m);
 void probeMix(const string& video, Model& m);
 Mat edgeBand(const Mat& C);
 vector<float> channelQuantiles(const Mat& m3, double q);  // je Kanal

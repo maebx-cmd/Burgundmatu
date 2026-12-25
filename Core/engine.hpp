@@ -68,6 +68,8 @@ struct Model {
     cv::Rect region;                               // Inhalt liegt nur in diesem Fenster (leer = ganzes Bild)
     // Standbild-Schätzung
     cv::Mat C;                                     // 32FC3 = a*O
+    cv::Mat base;                                  // 32FC3: mittlerer Inhalt (weich) – hält die Helligkeit, wenn die Deckkraft verstellt wird
+    std::vector<cv::Mat> noise;                    // Kompressionsrauschen je Stufe (Helligkeit 0–3, Farbe 4–7), 32F, Energie
     // Beschreibung
     std::vector<Section> sections;
     double tempo = 1, loopS = 0, loops = 0, coverage = 1, overlayFps = 25;
