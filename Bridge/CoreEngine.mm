@@ -104,7 +104,7 @@ struct Writer {
     AVAssetWriter *wr; AVAssetWriterInput *vi, *ai = nil; AVAssetWriterInputPixelBufferAdaptor *ad; AVAssetReader *ar = nil; AVAssetReaderTrackOutput *ao = nil; bool audioDone = true, ok = false; NSURL *url; CMSampleBufferRef pend = nullptr; int W, H;
     Writer(NSString *dst, int w, int h, double fps, double srcRate, AVAsset *audioFrom) : W(w & ~1), H(h & ~1) {
         url = [NSURL fileURLWithPath:dst]; [NSFileManager.defaultManager removeItemAtURL:url error:nil]; NSError *e = nil; wr = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&e]; if (!wr) throw std::runtime_error("Ausgabedatei kann nicht angelegt werden."); wr.shouldOptimizeForNetworkUse = YES;
-        double rate = std::clamp(std::max(srcRate * 1.6, double(W) * H * fps * 0.14), 1.5e6, 60e6);
+        double rate = std::clamp(std::max(srcRate * 2.5, double(W) * H * fps * 0.3), 6e6, 80e6);
         vi = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:@{AVVideoCodecKey : AVVideoCodecTypeH264, AVVideoWidthKey : @(W), AVVideoHeightKey : @(H),
             AVVideoColorPropertiesKey : @{AVVideoColorPrimariesKey : AVVideoColorPrimaries_ITU_R_709_2, AVVideoTransferFunctionKey : AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrixKey : AVVideoYCbCrMatrix_ITU_R_709_2},
             AVVideoCompressionPropertiesKey : @{AVVideoAverageBitRateKey : @(rate), AVVideoProfileLevelKey : AVVideoProfileLevelH264HighAutoLevel}}];
@@ -168,24 +168,25 @@ static NSError *err(const char *m) { return [NSError errorWithDomain:@"Engine" c
         cv::Mat img; if (ref && isImage) img = loadImage(ref);
         Result r = eng::analyse(v, ref && !isImage ? ref.UTF8String : "", ref && isImage, img, kind == 1 ? Kind::Still : kind == 2 ? Kind::Video : Kind::Auto, joint, c);
         NSMutableDictionary *d = [NSMutableDictionary dictionary]; std::lock_guard<std::mutex> g(_mx);
-        for (auto &s : v) { ClipResult *q = [ClipResult new]; auto it = r.models.find(s); if (it != r.models.end()) { _models[s] = it->second; q.ok = YES; q.text = S(it->second->describe()); q.alpha = it->second->alpha; q.exportable = it->second->exportable(); q.approximate = it->second->kind == "ebenen"; } else { _models.erase(s); q.text = S(r.errors.count(s) ? r.errors[s] : "Kein Overlay erkannt."); } d[S(s)] = q; }
+        for (auto &s : v) { ClipResult *q = [ClipResult new]; auto it = r.models.find(s); if (it != r.models.end()) { _models[s] = it->second; q.ok = YES; q.text = S(it->second->describe()); q.alpha = it->second->alpha; q.exportable = it->second->exportable(); q.approximate = it->second->kind == "ebenen"; q.windowed = !it->second->region.empty(); } else { _models.erase(s); q.text = S(r.errors.count(s) ? r.errors[s] : "Kein Overlay erkannt."); } d[S(s)] = q; }
         return d;
     } catch (std::exception &e) { if (error) *error = err(e.what()); return nil; }
 }
-- (UIImage *)preview:(NSString *)p frame:(NSInteger)f view:(NSInteger)view alpha:(float)a strength:(float)s denoise:(float)dn {
+- (UIImage *)preview:(NSString *)p frame:(NSInteger)f view:(NSInteger)view alpha:(float)a strength:(float)s denoise:(float)dn crop:(BOOL)crop {
     std::lock_guard<std::mutex> g(_pmx);
     @autoreleasepool { try {
         std::string k = p.UTF8String; auto m = [self modelFor:p]; if (m && !_sess.count(k)) { auto q = m->session(true); if (auto fs = std::dynamic_pointer_cast<FrameSource>(q->source)) fs->fast = true; _sess[k] = q; }
-        if (view == 2) return m ? toImage(_sess[k]->overlayImage(int(f))) : nil;
+        cv::Rect rg = m && crop ? m->region : cv::Rect(); auto cut = [&](const cv::Mat &x) { return rg.empty() ? x : cv::Mat(x(rg)).clone(); };
+        if (view == 2) return m ? toImage(cut(_sess[k]->overlayImage(int(f)))) : nil;
         if (!_psrc || _psrc->path != k) _psrc = std::make_shared<FrameSource>(k, 3, true);
-        cv::Mat fr = _psrc->get(int(f)); if (fr.empty()) { _psrc.reset(); return nil; } if (view == 1 || !m) return toImage(fr); return toImage(_sess[k]->remove(fr, int(f), a, s, dn));
+        cv::Mat fr = _psrc->get(int(f)); if (fr.empty()) { _psrc.reset(); return nil; } if (view == 1 || !m) return toImage(cut(fr)); return toImage(cut(_sess[k]->remove(fr, int(f), a, s, dn)));
     } catch (...) { _psrc.reset(); return nil; } }
 }
-- (BOOL)exportVideo:(NSString *)p to:(NSString *)dst alpha:(float)a strength:(float)s denoise:(float)dn progress:(ProgressBlock)progress error:(NSError **)error {
+- (BOOL)exportVideo:(NSString *)p to:(NSString *)dst alpha:(float)a strength:(float)s denoise:(float)dn crop:(BOOL)crop progress:(ProgressBlock)progress error:(NSError **)error {
     _cancel = false;
     try {
-        auto m0 = [self modelFor:p]; if (!m0) throw std::runtime_error("Bitte zuerst das Overlay erkennen lassen."); auto m = m0->session(false); std::string k = p.UTF8String; auto inf = probe(k); AVReader rd(k); Writer w(dst, inf.w, inf.h, inf.fps, rd.track.estimatedDataRate, rd.asset); cv::Mat fr; int i = 0; CMTime t0 = kCMTimeInvalid;
-        while (rd.grab()) { @autoreleasepool { if (_cancel) throw Cancelled(); if (!rd.retrieve(fr)) break; CMTime t = rd.pts(); if (CMTIME_IS_INVALID(t0)) t0 = kCMTimeZero; w.video(m->remove(fr, i, a, s, dn), t); if (++i % 3 == 0) progress(std::min(.995, double(i) / inf.frames), [NSString stringWithFormat:@"Exportiere Bild %d von %d", i, inf.frames]); } }
+        auto m0 = [self modelFor:p]; if (!m0) throw std::runtime_error("Bitte zuerst das Overlay erkennen lassen."); auto m = m0->session(false); std::string k = p.UTF8String; auto inf = probe(k); AVReader rd(k); cv::Rect rg = crop ? m->region : cv::Rect(); if (rg.empty()) rg = cv::Rect(0, 0, inf.w, inf.h); rg.width &= ~1; rg.height &= ~1; Writer w(dst, rg.width, rg.height, inf.fps, rd.track.estimatedDataRate, rd.asset); cv::Mat fr; int i = 0; CMTime t0 = kCMTimeInvalid;
+        while (rd.grab()) { @autoreleasepool { if (_cancel) throw Cancelled(); if (!rd.retrieve(fr)) break; CMTime t = rd.pts(); if (CMTIME_IS_INVALID(t0)) t0 = kCMTimeZero; w.video(m->remove(fr, i, a, s, dn)(rg), t); if (++i % 3 == 0) progress(std::min(.995, double(i) / inf.frames), [NSString stringWithFormat:@"Exportiere Bild %d von %d", i, inf.frames]); } }
         if (!i) throw std::runtime_error("Video kann nicht gelesen werden."); w.finish(); progress(1, @"Fertig"); return YES;
     } catch (std::exception &e) { if (error) *error = err(e.what()); return NO; }
 }

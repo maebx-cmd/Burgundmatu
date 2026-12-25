@@ -46,7 +46,7 @@ struct Corr3D {
         };
         vector<float> wt, wy, wx; vector<int> dt, dy, dx;
         ovl(int(n[0]), sT, o.T, wt, dt); ovl(int(n[1]), sH, o.h, wy, dy); ovl(int(n[2]), sW, o.w, wx, dx);
-        double amin = std::max(0.03 * sH * sW, 0.35 * o.h * o.w);
+        double amin = std::max(0.03 * sH * sW, std::min(0.35 * o.h * o.w, 0.6 * sH * sW));   // stark gezoomt: kleiner Ausschnitt füllt das Bild
         float best = -1e30f; size_t bi = 0; vector<float> smp;
         for (size_t t = 0; t < n[0]; ++t) {
             if (wt[t] < minT) continue;
@@ -75,33 +75,40 @@ Coarse coarseSearch(const Stack& v, double fv, int VW, int VH, const Stack& o, d
     double fa = std::clamp(14e6 / ((dv + dO) * (2 * v.w) * (2 * v.h)), 2.0, 5.0);
     fa = std::min({fa, fv, std::max(fo, 2.0)});
     FStack V = features(v, resampleT(v.T, fv, fa, 1));
+    // Für stark vergrößerte Overlays (Ausschnitt der Vorlage) reicht ein halb so feines Raster
+    Stack vh; vh.T = v.T; vh.w = std::max(16, v.w / 2); vh.h = std::max(16, v.h / 2); vh.d.resize(size_t(vh.T) * vh.w * vh.h);
+    for (int i = 0; i < v.T; ++i) resizeTo(v.at(i), Size(vh.w, vh.h)).copyTo(vh.at(i));
+    FStack Vh = features(vh, resampleT(v.T, fv, fa, 1));
     int minT = int(std::max(4.0, fa * std::clamp(0.25 * std::min(dv, dO), 1.0, 10.0)));
     auto fixed = placements(VW, VH, OW, OH); double base = std::min(double(VW) / OW, double(VH) / OH);
     vector<Placement> freeP;
     for (int i = 0; i < 50; ++i) { double s = base * 1.45 * std::pow(0.16 / 1.45, i / 49.0); freeP.push_back({"frei", s, s}); }
+    vector<Placement> zoomP; for (int i = 0; i < 26; ++i) { double s = base * 1.5 * std::pow(4.2 / 1.5, i / 25.0); zoomP.push_back({"frei", s, s}); }
     const vector<double> speeds{0.5, 0.75, 0.8, 0.9, 24 / 25., 25 / 24., 1.1, 1.25, 1.5, 2.0, 4 / 3., 2 / 3.};
     struct P { Placement p; bool f; double s; }; vector<P> plan;
     for (bool f : {false, true}) for (auto& p : fixed) plan.push_back({p, f, 1});
     for (double s : speeds) for (auto& p : fixed) plan.push_back({p, false, s});
     size_t nEarly = plan.size();
     for (auto& p : freeP) plan.push_back({p, false, 1});
+    for (auto& p : zoomP) plan.push_back({p, false, 1});
     for (auto& p : freeP) plan.push_back({p, true, 1});
+    for (auto& p : zoomP) plan.push_back({p, true, 1});
     for (double s : speeds) for (auto& p : fixed) plan.push_back({p, true, s});
-    std::unique_ptr<Corr3D> corr;
+    std::unique_ptr<Corr3D> corrs[2];
     auto test = [&](const Placement& p, bool flip, double sp) {
-        Coarse r;
-        Size sz(std::max(6, int(std::lround(OW * p.sx * k))), std::max(6, int(std::lround(OH * p.sy * k))));
+        Coarse r; bool half = p.name == "frei" && p.sx > base * 1.46; auto& corr = corrs[half]; FStack& V_ = half ? Vh : V; const double kf = v.w / double(VW), k = half ? double(vh.w) / VW : kf, ky = half ? double(vh.h) / VH : kf;
+        Size sz(std::max(6, int(std::lround(OW * p.sx * k))), std::max(6, int(std::lround(OH * p.sy * ky))));
         auto ids = resampleT(o.T, fo, fa, sp); if (ids.size() < 4) return r;
         Stack q; q.T = int(ids.size()); q.w = sz.width; q.h = sz.height; q.d.resize(size_t(q.T) * q.w * q.h);
         vector<int> all(q.T);
         for (int i = 0; i < q.T; ++i) { all[i] = i; Mat a = o.at(ids[i]); if (flip) { Mat b; cv::flip(a, b, 1); a = b; }
             resizeTo(a, sz, sz.width < o.w ? cv::INTER_AREA : cv::INTER_LINEAR).copyTo(q.at(i)); }
         FStack O = features(q, all);
-        if (!corr || !corr->fits(O.T, O.h, O.w)) { corr.reset(); corr = std::make_unique<Corr3D>(V, O.T, O.h, O.w); }
+        if (!corr || !corr->fits(O.T, O.h, O.w)) { corrs[0].reset(); corrs[1].reset(); corr = std::make_unique<Corr3D>(V_, O.T, O.h, O.w); }
         auto z = corr->search(O, minT);
-        double ax = sz.width / k / OW, ay = sz.height / k / OH;
+        double ax = sz.width / k / OW, ay = sz.height / ky / OH;
         r.z = z[0]; r.name = p.name; r.flip = flip; r.speed = sp; r.pl = p;
-        r.M = Matx23d(ax, 0, z[3] / k + (ax - 1) / 2, 0, ay, z[2] / k + (ay - 1) / 2);
+        r.M = Matx23d(ax, 0, z[3] / k + (ax - 1) / 2, 0, ay, z[2] / ky + (ay - 1) / 2);
         return r;
     };
     Coarse best; const double zok = 16, zmin = 10;
@@ -380,7 +387,7 @@ struct Refiner {
         for (size_t i = 0; i < o.size(); ++i) { Mat q = o[i].mul(m); n += V[2 * i].dot(q); e += q.dot(q); } return n / std::sqrt(e);
     }
     // -> Güte; M und dt werden angepasst
-    double run(Matx23d& M, int& dt, const vector<int>& dets, const Ctx& c, string& how) {
+    double run(Matx23d& M, int& dt, const vector<int>& dets, const Ctx& c, string& how, bool snap = true) {
         double quality = 0; Matx33d Si = S.inv(), D; double good;
         const int bsz[3] = {128, 64, 64};
         for (int it = 0; it < 3; ++it) {
@@ -393,7 +400,7 @@ struct Refiner {
             auto P = blocks(M, dt, bsz[it], 1); if (!fitAffine(P, D, good)) break;
             int k = 0; for (auto& p : P) k += p.q > 8; quality = good * k / P.size(); M = to2(Si * D * S * to3(M));
         }
-        how = "frei";
+        how = "frei"; if (!snap) return quality;
         for (auto& p : placements(VW, VH, OW, OH)) { Matx23d A(p.sx, 0, (VW - OW * p.sx) / 2 + (p.sx - 1) / 2, 0, p.sy, (VH - OH * p.sy) / 2 + (p.sy - 1) / 2); if (cornerDiff(A, M, OW, OH) < 0.6 / s) { M = A; how = p.name; break; } }
         return quality;
     }
@@ -463,6 +470,75 @@ Photo photometry(const vector<Mat>& V3, const vector<Mat>& O3, const Mat& m) {
     return p;
 }
 
+// Farbfilter des Overlays aus Bereichen lernen, in denen NUR das Overlay zu sehen ist (V = T(O)).
+// Trimmt auf das am besten passende Viertel aller Pixel; der Rest darf beliebig anders sein.
+bool toneFromPlain(const vector<Mat>& V, const vector<Mat>& O, Tone& T) {
+    vector<cv::Vec3f> v, o; cv::RNG rng(7); for (size_t i = 0; i < V.size(); ++i) for (int k = 0; k < 1500; ++k) { int y = rng.uniform(0, V[i].rows), x = rng.uniform(0, V[i].cols); v.push_back(V[i].at<cv::Vec3f>(y, x)); o.push_back(O[i].at<cv::Vec3f>(y, x)); }
+    size_t n = v.size(); double bestR = 1e9; for (double c0 : {1.0, 1.25, .8}) {
+        Tone t = Tone::zeros(); for (int c = 0; c < 3; ++c) { t(c, 0) = float(c0); t(c, 4) = float(128 * (1 - c0)); } double med = 1e9;
+        for (int it = 0; it < 14; ++it) {
+            vector<float> r(n); auto feat = [&](size_t i, int c) { float q = o[i][c], l = .114f * o[i][0] + .587f * o[i][1] + .299f * o[i][2]; return cv::Vec<double, 5>(q, q * q / 255, q * q * q / 65025, l, 1); };
+            for (size_t i = 0; i < n; ++i) { double e = 0; for (int c = 0; c < 3; ++c) { auto f = feat(i, c); double p = 0; for (int k = 0; k < 5; ++k) p += t(c, k) * f[k]; p = std::clamp(p, 0.0, 255.0) - v[i][c]; e += p * p; } r[i] = float(std::sqrt(e / 3)); }
+            auto q = r; float th = quantile(q, .22); q = r; med = quantile(q, .11);
+            for (int c = 0; c < 3; ++c) { cv::Matx<double, 5, 5> A = cv::Matx<double, 5, 5>::zeros(); cv::Vec<double, 5> b(0, 0, 0, 0, 0); double w = 0; for (size_t i = 0; i < n; ++i) if (r[i] <= th) { auto f = feat(i, c); if (v[i][c] < 3 || v[i][c] > 252) continue; ++w; for (int x = 0; x < 5; ++x) { b[x] += f[x] * v[i][c]; for (int y = 0; y < 5; ++y) A(x, y) += f[x] * f[y]; } } if (w < 50) continue; double pr[5] = {1, 0, 0, 0, 0}, la[5] = {.8, 2, 2, .8, .0005}; for (int x = 0; x < 5; ++x) { A(x, x) += la[x] * w; b[x] += la[x] * w * pr[x]; } auto s = A.solve(b, cv::DECOMP_CHOLESKY); for (int x = 0; x < 5; ++x) t(c, x) = float(s[x]); }
+        }
+        if (med < bestR) { bestR = med; T = t; }
+    }
+    // Steigung deutlich unter 1 heißt: kein reines Overlay, sondern gemischt mit dunklem Inhalt. Und ohne spürbaren Filter lieber keinen.
+    double dev = 0, sl = 0; for (size_t i = 0; i < n; i += 7) for (int c = 0; c < 3; ++c) { float l = .114f * o[i][0] + .587f * o[i][1] + .299f * o[i][2], q = o[i][c], p = T(c, 0) * q + T(c, 1) * q * q / 255 + T(c, 2) * q * q * q / 65025 + T(c, 3) * l + T(c, 4); dev += std::abs(std::clamp(p, 0.f, 255.f) - q); }
+    dev /= 3.0 * ((n + 6) / 7); for (int c = 0; c < 3; ++c) { auto g = [&](double q) { return T(c, 0) * q + T(c, 1) * q * q / 255 + T(c, 2) * q * q * q / 65025 + T(c, 3) * q; }; sl += (g(190) - g(60)) / 130 / 3; }
+    return bestR < 3.5 && sl > .8 && dev > 6;
+}
+// Farbfilter aus den Kanten schätzen, wenn das Overlay überall gemischt ist (Grundhelligkeit nicht messbar -> Schwarz bleibt Schwarz)
+bool toneFromEdges(const vector<Mat>& V3, const vector<Mat>& O3, const Mat& m, double a, Tone& T) {
+    vector<float> F[7], Y[3]; Tone t = Tone::zeros(); vector<vector<Mat>> vs, os; for (size_t i = 0; i < V3.size(); ++i) { vector<Mat> v, o; cv::split(V3[i], v); cv::split(O3[i], o); Mat l = o[0] * .114 + o[1] * .587 + o[2] * .299; o.push_back(l); vs.push_back(v); os.push_back(o); }
+    double c0 = 0, c1 = 0;
+    for (int c = 0; c < 3; ++c) {
+        vector<float> f[4], y; for (size_t i = 0; i < vs.size(); ++i) { Mat q = os[i][c], q2 = q.mul(q) / 255, q3 = q2.mul(q) / 255; const Mat ph[4] = {q, q2, q3, os[i][3]}; for (int k = 0; k < 4; ++k) { vector<float> d; dpairs(ph[k], vs[i][c], m, f[k], d); if (!k) y.insert(y.end(), d.begin(), d.end()); } }
+        size_t n = y.size(); if (n < 500) return false; double xx = 0; for (float q : f[0]) xx += q * q; cv::Vec4d w(a, 0, 0, 0), w0 = w; vector<float> r(n), s; double sc = 1;
+        auto cost = [&](const cv::Vec4d& u) { double e = 0; for (size_t i = 0; i < n; ++i) { double q = y[i]; for (int k = 0; k < 4; ++k) q -= u[k] * f[k][i]; e += std::log1p(q * q / (sc * sc)); } return e; };
+        for (int it = 0; it < 15; ++it) { for (size_t i = 0; i < n; ++i) { double q = y[i]; for (int k = 0; k < 4; ++k) q -= w[k] * f[k][i]; r[i] = std::abs(float(q)); } s = r; if (it < 6) sc = medianOf(s) + .3; cv::Matx44d A = cv::Matx44d::zeros(); cv::Vec4d b(0, 0, 0, 0); for (size_t i = 0; i < n; ++i) { double q = 1 / (1 + r[i] * r[i] / (sc * sc)); for (int x = 0; x < 4; ++x) { b[x] += q * f[x][i] * y[i]; for (int z = 0; z < 4; ++z) A(x, z) += q * f[x][i] * f[z][i]; } } double la[4] = {.0001, .0006, .0006, .0001}; for (int x = 0; x < 4; ++x) A(x, x) += la[x] * xx; b[0] += la[0] * xx * a; w = A.solve(b, cv::DECOMP_CHOLESKY); }
+        c0 += cost(w0); c1 += cost(w); for (int k = 0; k < 4; ++k) t(c, k) = float(w[k] / a);
+    }
+    if (c1 > .995 * c0) return false;
+    for (int c = 0; c < 3; ++c) for (int q = 32; q <= 255; q += 32) { double n = q / 255.0, v = t(c, 0) * q + t(c, 1) * q * n + t(c, 2) * q * n * n + t(c, 3) * q; if (v < .25 * q || v > 2.2 * q) return false; }   // unplausibel
+    double dev = 0; size_t nd = 0; for (size_t i = 0; i < O3.size(); i += 5) { Mat d = mean3(cv::abs(applyTone(O3[i], t) - O3[i])); dev += cv::mean(d, m)[0]; ++nd; } if (dev / std::max<size_t>(nd, 1) < 6) return false;   // kaum ein Unterschied: weglassen
+    T = t; return true;
+}
+
+// Liegt der Inhalt nur in einem Fenster über dem Overlay-Video? Außerhalb gilt dann V = O, dort gibt es
+// nichts zu retten – und diese Fläche würde die Deckkraft Richtung 100 % verfälschen.
+// D: wie stark sich Video und Overlay je Pixel unterscheiden (oberes Quartil über die Zeit)
+cv::Rect findWindow(const Mat& D, const Mat& valid) {
+    double k = std::min(1.0, 72.0 / std::max(D.rows, D.cols)); Size gs(std::max(8, int(std::lround(D.cols * k))), std::max(8, int(std::lround(D.rows * k))));
+    Mat g = resizeTo(D, gs), va = resizeTo(valid, gs); vector<float> all; for (int y = 0; y < g.rows; ++y) for (int x = 0; x < g.cols; ++x) if (va.at<float>(y, x) > .9f) all.push_back(g.at<float>(y, x));
+    if (all.size() < 50) return {}; auto t = all; float q95 = quantile(t, .9); t = all; float q05 = quantile(t, .08); if (q05 > 7 || q95 < 10) return {};
+    float th = std::max(5.f, std::min(q05 * 2.2f, .5f * q95)); int H = g.rows, W = g.cols; Mat s(H + 1, W + 1, CV_32S, cv::Scalar(0)); int tot = 0;
+    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) { int v = va.at<float>(y, x) <= .9f ? 0 : g.at<float>(y, x) > th ? 2 : -1; tot += v; s.at<int>(y + 1, x + 1) = v + s.at<int>(y, x + 1) + s.at<int>(y + 1, x) - s.at<int>(y, x); }
+    int best = -(1 << 30); cv::Rect r; for (int y0 = 0; y0 < H; ++y0) for (int y1 = y0 + 4; y1 <= H; ++y1) for (int x0 = 0; x0 < W; ++x0) for (int x1 = x0 + 4; x1 <= W; ++x1) { int v = s.at<int>(y1, x1) - s.at<int>(y0, x1) - s.at<int>(y1, x0) + s.at<int>(y0, x0); if (v > best) { best = v; r = cv::Rect(x0, y0, x1 - x0, y1 - y0); } }
+    int in = 0, inHi = 0, out = 0, outHi = 0; for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) { if (va.at<float>(y, x) <= .9f) continue; bool hi = g.at<float>(y, x) > th; if (r.contains(cv::Point(x, y))) { ++in; inHi += hi; } else { ++out; outHi += hi; } }
+    if (out < .05 * (in + out) || outHi > .12 * out || inHi < .6 * in) return {};
+    // Kanten pixelgenau: stärkster Sprung im Profil quer zur Kante
+    double fx = double(D.cols) / W, fy = double(D.rows) / H; int X0 = int(r.x * fx), X1 = int((r.x + r.width) * fx), Y0 = int(r.y * fy), Y1 = int((r.y + r.height) * fy);
+    Mat L; cv::log(D + 2, L); auto edge = [&](int e, int n, int a, int b, bool vert, bool rise, double f) { if ((rise && e <= int(f)) ) e = std::max(e, 0); int R = int(3 * f) + 2; vector<double> p(n); for (int i = std::max(0, e - R - 2); i < std::min(n, e + R + 2); ++i) p[i] = cv::mean(vert ? L(cv::Range(a, b), cv::Range(i, i + 1)) : L(cv::Range(i, i + 1), cv::Range(a, b)))[0];
+        double bst = .25; int bi = rise ? (e <= f ? 0 : e) : (e >= n - f ? n : e); for (int i = std::max(2, e - R); i <= std::min(n - 2, e + R); ++i) { double d = (p[i] + p[i + 1 < n ? i + 1 : i] - p[i - 1] - p[i - 2]) / 2 * (rise ? 1 : -1); if (d > bst) { bst = d; bi = i; } } return bi; };
+    int mx = int(.15 * (X1 - X0)), my = int(.15 * (Y1 - Y0)); int l = edge(X0, D.cols, Y0 + my, Y1 - my, true, true, fx), rr = edge(X1, D.cols, Y0 + my, Y1 - my, true, false, fx), u = edge(Y0, D.rows, X0 + mx, X1 - mx, false, true, fy), d = edge(Y1, D.rows, X0 + mx, X1 - mx, false, false, fy);
+    if (rr - l < 16 || d - u < 16 || double(rr - l) * (d - u) > .95 * D.total()) return {}; return {l, u, rr - l, d - u};
+}
+cv::Rect windowFrom(FrameSource& sv, const vector<int>& ts, const std::function<Mat(int)>& ov, const Mat& cover, int VW, int VH, const Ctx& c, Tone* tone = nullptr, bool* hasTone = nullptr) {
+    double s = std::min(1.0, 720.0 / std::max(VW, VH)); Size sz(int(std::lround(VW * s)), int(std::lround(VH * s))); vector<Mat> d, av, bo;
+    for (int t : ts) { c.check(); Mat fr = sv.get(t), o = ov(t); if (fr.empty() || o.empty()) continue; Mat a = blur(f32(resizeTo(fr, sz)), 1.2), b = blur(f32(resizeTo(o, sz)), 1.2); d.push_back(mean3(cv::abs(a - b))); if (tone) { Size q(sz.width / 3, sz.height / 3); av.push_back(resizeTo(a, q)); bo.push_back(resizeTo(b, q)); } }
+    if (d.size() < 8) return {}; Mat D(sz, CV_32F); cv::parallel_for_({0, sz.height}, [&](const cv::Range& r) { vector<float> v; for (int y = r.start; y < r.end; ++y) for (int x = 0; x < sz.width; ++x) { v.clear(); for (auto& m : d) v.push_back(m.at<float>(y, x)); D.at<float>(y, x) = quantile(v, .75); } });
+    cv::Rect r = findWindow(D, resizeTo(cover, sz)); if (tone) {
+        // zweiter Versuch mit gelerntem Farbfilter (Overlay wurde heller/kräftiger/kontrastreicher gemacht)
+        Tone t; if (toneFromPlain(av, bo, t)) { Mat D2(av[0].size(), CV_32F); vector<Mat> e; for (size_t i = 0; i < av.size(); ++i) e.push_back(mean3(cv::abs(av[i] - cv::min(cv::max(applyTone(bo[i], t), 0), 255)))); vector<float> v; for (int y = 0; y < D2.rows; ++y) for (int x = 0; x < D2.cols; ++x) { v.clear(); for (auto& m : e) v.push_back(m.at<float>(y, x)); D2.at<float>(y, x) = quantile(v, .75); }
+            Mat U = resizeTo(D2, sz, cv::INTER_LINEAR); cv::Rect r2 = findWindow(U, resizeTo(cover, sz)); auto outside = [&](const Mat& X, const cv::Rect& q) { Mat k = Mat::ones(sz, CV_8U); k(q).setTo(0); return cv::mean(X, k)[0]; };
+            if (!r2.empty() && (r.empty() || outside(U, r2) < .75 * outside(D, r))) {                         // Kanten im unbearbeiteten Raster nachziehen
+                r = r2; *tone = t; *hasTone = true; } } }
+    if (r.empty()) return r; int in = s < 1 ? 1 : 0; auto e = [&](int v, int n, int N, bool lo) { return v <= 0 ? 0 : v >= n ? N : int(std::lround(v / s)) + (lo ? 1 + in : -1 - in); };
+    int x0 = e(r.x, sz.width, VW, true), x1 = e(r.x + r.width, sz.width, VW, false), y0 = e(r.y, sz.height, VH, true), y1 = e(r.y + r.height, sz.height, VH, false); return {x0, y0, x1 - x0, y1 - y0};
+}
+
 void fitRamp(const vector<int>& t, const vector<double>& g, double a, int edge, bool rise, int& e0, int& L0) {
     double b = 1e18, hb = 1e18; int be = edge, bl = 0, he = edge;
     for (int sh = -30; sh <= 30; ++sh) for (int L : {0, 3, 5, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60}) {
@@ -471,6 +547,81 @@ void fitRamp(const vector<int>& t, const vector<double>& g, double a, int edge, 
         if (!L && s < hb) { hb = s; he = e; } if (s < b) { b = s; be = e; bl = L; }
     }
     if (b < 0.8 * hb - 0.5) { e0 = be; L0 = bl; } else { e0 = he; L0 = 0; }
+}
+// Langsam zoomendes oder wanderndes Overlay: Lage und Zeitversatz in kurzen Fenstern verfolgen.
+// Vom sichersten Fenster aus nach beiden Seiten, jeweils mit Vorhersage aus den letzten beiden Schritten.
+struct Track { bool on = false; double q = 0; vector<double> t; vector<Matx23d> M; vector<double> tau; };
+Track trackDrift(FrameSource& sv, FrameSource& so, const vector<int>& idx, const vector<Seg>& segs, double fv, double slope0, int VW, int VH, int OW, int OH, const Matx23d& M0, bool flip, const Ctx& c) {
+    Track R; int T = int(idx.size()); double px = std::max(VW, VH) / 960.0;
+    auto segOf = [&](int t) { for (auto& s : segs) if (t >= s.t0 && t < s.t1) return int(&s - &segs[0]); return -1; };
+    bool probing = true; double mNew = 0, mOld = 0;
+    // -> Güte; M und Versatz (in Overlaybildern) relativ zu tau0 werden angepasst
+    auto win = [&](double tc, const std::function<double(int)>& tau0, Matx23d& M, int& dt, int rng, int np, double half) {
+        Refiner Q(VW, VH, OW, OH, flip); vector<int> dets; for (int d = -rng; d <= rng; ++d) dets.push_back(d); int sg = segOf(int(tc)); Ctx mute = c; mute.prog = [](double, const string&) {};
+        auto ids = linspaceIdx(std::max(0.0, tc - half * fv), std::min(T - 1.0, tc + half * fv), np); uniq(ids);
+        for (int t : ids) { if (sg >= 0 && segOf(t) >= 0 && segOf(t) != sg) continue; Mat fr = sv.get(t); if (fr.empty()) continue; vector<Mat> os; int k0 = int(std::floor(tau0(t) + 1e-6)); for (int d : dets) { Mat o = so.get(k0 + d); if (o.empty()) break; os.push_back(gray(o)); } if (os.size() != dets.size()) continue; Q.V.push_back(Q.vis(fr)); for (size_t k = 0; k < dets.size(); ++k) Q.O[dets[k]].push_back(os[k]); }
+        if (Q.V.size() < 4) return 0.0; string how; Matx23d A = M; double q = Q.run(A, dt, dets, mute, how, false); if (q > .08) { M = A; if (probing) { mNew += Q.match(A, dt); mOld += Q.match(M0, dt); } } return q;
+    };
+    vector<int> on; for (int t = 0; t < T; ++t) if (idx[t] >= 0) on.push_back(t); if (on.size() < 2.5 * fv) return R;
+    // Schnelltest an fünf Stellen
+    double bq = -1; double bt = 0; Matx23d bM; double bo = 0; double spread = 0; vector<Matx23d> probe; c(0, "Prüfe, ob sich das Overlay bewegt …");
+    for (double f : {.06, .28, .5, .72, .94}) { c.check(); int t = on[size_t(f * (on.size() - 1))]; Matx23d M = M0; int dt = 0; double off = idx[t] - slope0 * t; double q = win(t, [&](int x) { return off + slope0 * x; }, M, dt, 1, 8, .35); if (q < .15) for (double z : {.94, 1.06, .88, 1.13}) { Matx23d M2 = to2(Matx33d(z, 0, (1 - z) * VW / 2, 0, z, (1 - z) * VH / 2, 0, 0, 1) * to3(M0)); int d2 = 0; double q2 = win(t, [&](int x) { return off + slope0 * x; }, M2, d2, 3, 8, .35); if (q2 > q) { q = q2; M = M2; dt = d2; } if (q > .3) break; } if (q > .15) { probe.push_back(M); spread = std::max(spread, cornerDiff(M, M0, OW, OH)); } if (q > bq) { bq = q; bt = t; bM = M; bo = off + dt; } }
+    probing = false; if (bq < .15 || (probe.size() >= 4 && (spread < 1.2 * px || mNew < 1.05 * mOld))) return R;     // nur Messrauschen
+    double step = std::max(.4, on.size() / fv / 90) * fv; struct P { double t; Matx23d M; double tau; }; vector<P> all;
+    auto walk = [&](int dir) {
+        vector<P> h{{bt, bM, bo + slope0 * bt}}; int miss = 0;
+        for (double t = bt + dir * step; t >= .3 * fv && t <= T - 1 - .3 * fv; t += dir * step) {
+            c.check(); c(std::abs(t - bt) / std::max(1.0, double(on.back() - on.front())), "Verfolge die Bewegung des Overlays …");
+            auto& a = h.back(); Matx23d M = a.M; double tau = a.tau + slope0 * (t - a.t), sl = slope0; if (h.size() > 1) { auto& b = h[h.size() - 2]; double k = (t - a.t) / (a.t - b.t); M = a.M + (a.M - b.M) * std::clamp(k, 0.0, 2.0); }
+            if (h.size() > 4) { auto& b = h[h.size() - 5]; double s2 = (a.tau - b.tau) / (a.t - b.t); if (s2 > .3 * slope0 && s2 < 3 * slope0) { sl = s2; tau = a.tau + sl * (t - a.t); } }
+            if (segOf(int(t)) >= 0 && segOf(int(a.t)) >= 0 && segOf(int(t)) != segOf(int(a.t))) tau = idx[int(t)];
+            int dt = 0; Matx23d M2 = M; double q = win(t, [&](int x) { return tau + sl * (x - t); }, M2, dt, 3, 8, .3); if (q < .1 || cornerDiff(M2, M, OW, OH) > 25 * px) { if (++miss > 4) break; continue; } miss = 0; h.push_back({t, M2, std::floor(tau + 1e-6) + dt});
+        } h.erase(h.begin()); all.insert(all.end(), h.begin(), h.end());
+    };
+    all.push_back({bt, bM, bo + slope0 * bt}); walk(1); walk(-1); std::sort(all.begin(), all.end(), [](const P& a, const P& b) { return a.t < b.t; }); if (all.size() < 5) return R;
+    // Ausreißer glätten (Median über 3), danach leicht mitteln
+    for (size_t i = 0; i < all.size(); ++i) { size_t a = i ? i - 1 : 0, b = std::min(all.size() - 1, i + 1); Matx23d M = all[i].M; if (i && i + 1 < all.size()) for (int k = 0; k < 6; ++k) { double v[3] = {all[a].M.val[k], all[i].M.val[k], all[b].M.val[k]}; std::sort(v, v + 3); M.val[k] = v[1]; } R.t.push_back(all[i].t); R.M.push_back(M); R.tau.push_back(all[i].tau); }
+    auto S = R.M; for (size_t i = 1; i + 1 < S.size(); ++i) R.M[i] = S[i - 1] * .25 + S[i] * .5 + S[i + 1] * .25;
+    double sp = 0; for (auto& a : R.M) for (auto& b : R.M) sp = std::max(sp, cornerDiff(a, b, OW, OH)); R.on = sp > 1.2 * px; R.q = all.size() * step > .5 * on.size() ? bq : 0; return R;
+}
+Matx23d trackAt(const Track& R, double t) {
+    size_t n = R.t.size(); size_t i = std::lower_bound(R.t.begin(), R.t.end(), t) - R.t.begin(); i = std::clamp<size_t>(i, 1, n - 1); if (n > 4 && (t < R.t.front() || t > R.t.back())) { size_t a = t < R.t.front() ? 0 : n - 4, b = a + 3; double k = (t - R.t[a]) / (R.t[b] - R.t[a]); return R.M[a] * (1 - k) + R.M[b] * k; }
+    double k = (t - R.t[i - 1]) / (R.t[i] - R.t[i - 1]); return R.M[i - 1] * (1 - k) + R.M[i] * k;
+}
+// Feinschliff der bewegten Lage: direkte Bildanpassung (Gauß-Newton, robust) in kurzen Fenstern, danach glatte Bahn durch alle Fenster
+void polishTrack(Track& R, FrameSource& sv, FrameSource& so, const vector<int>& idx, double fv, int VW, int VH, int OW, int OH, bool flip, int iters, const Ctx& c) {
+    const int T = int(idx.size()); double s = std::min(1.0, 960.0 / std::max(VW, VH)); int w = int(std::lround(VW * s)), h = int(std::lround(VH * s)); Matx33d S = scaleM(w, h, VW, VH), Si = S.inv();
+    vector<double> node; for (double t = 0; t < T; t += std::max(.4, T / fv / 160) * fv) if (idx[int(t)] >= 0) node.push_back(t); if (node.size() < 6) return;
+    Track N; N.on = R.on; N.q = R.q; int nn = int(node.size()); vector<double> wt(nn, 0); vector<Matx23d> raw(nn);
+    for (int k = 0; k < nn; ++k) {
+        c.check(); c(double(k) / nn, "Schleife die Bewegung fein …"); Matx23d base = trackAt(R, node[k]); raw[k] = base; vector<Mat> dv, ov; vector<Matx23d> A;
+        for (int j = -2; j <= 2; ++j) { int t = int(std::lround(node[k] + j * .04 * fv + (std::abs(j) > 0 ? j : 0))); if (t < 0 || t >= T || idx[t] < 0) continue; Mat fr = sv.get(t), o = so.get(idx[t]); if (fr.empty() || o.empty()) continue; dv.push_back(detail(gray(resizeTo(fr, Size(w, h))), .8, 3, 8)); ov.push_back(o); A.push_back(to2(S * to3(trackAt(R, t)))); }
+        if (dv.size() < 3) continue; int n = int(dv.size()); Matx33d D = Matx33d::eye(); bool good = false; double cc = 0;
+        for (int it = 0; it < iters; ++it) {
+            vector<cv::Matx44d> H(n, cv::Matx44d::zeros()); vector<cv::Vec4d> B(n, cv::Vec4d(0, 0, 0, 0)); vector<double> co(n, 0);
+            cv::parallel_for_({0, n}, [&](const cv::Range& g) { for (int i = g.start; i < g.end; ++i) {
+                Matx23d Ai = to2(D * to3(A[i])); Mat e = detail(gray(warpOverlay(ov[i], Ai, Size(w, h), flip)), .8, 3, 8), mk = overlayMask(OW, OH, Ai, Size(w, h)) > .99, gx, gy; cv::erode(mk, mk, Mat::ones(5, 5, CV_8U)); cv::Sobel(e, gx, CV_32F, 1, 0, 3, .125); cv::Sobel(e, gy, CV_32F, 0, 1, 3, .125);
+                double ve = 0, ee = 1e-6, vv = 1e-6; for (int y = 0; y < h; ++y) { auto *v = dv[i].ptr<float>(y), *q = e.ptr<float>(y); auto* m = mk.ptr<uchar>(y); for (int x = 0; x < w; ++x) if (m[x]) { ve += v[x] * q[x]; ee += q[x] * q[x]; vv += v[x] * v[x]; } }
+                double gn = ve / ee; co[i] = ve / std::sqrt(ee * vv); if (gn <= 0) continue;
+                for (int p = 0; p < 2; ++p) { double rr = 0, r2 = 0, a = 0, b = 0; size_t cn = 0; for (int y = 0; y < h; ++y) { auto *v = dv[i].ptr<float>(y), *q = e.ptr<float>(y); auto* m = mk.ptr<uchar>(y); for (int x = 0; x < w; ++x) if (m[x]) { double d = v[x] - gn * q[x]; rr += std::abs(d); ++cn; } } r2 = 1.5 * rr / std::max<size_t>(cn, 1) + 1e-3;
+                    for (int y = 0; y < h; ++y) { auto *v = dv[i].ptr<float>(y), *q = e.ptr<float>(y), *X = gx.ptr<float>(y), *Y = gy.ptr<float>(y); auto* m = mk.ptr<uchar>(y); double cy = y - h * .5; for (int x = 0; x < w; ++x) if (m[x]) { double d = v[x] - gn * q[x], u = 1 / (1 + d * d / (r2 * r2)); u *= u; a += u * v[x] * q[x]; b += u * q[x] * q[x]; if (p) { double cx = x - w * .5, gX = -X[x] * gn, gY = -Y[x] * gn, J[4] = {gX, gY, (gX * cx + gY * cy) / h, (gY * cx - gX * cy) / h}; for (int k1 = 0; k1 < 4; ++k1) { B[i][k1] += u * J[k1] * d; for (int k2 = k1; k2 < 4; ++k2) H[i](k1, k2) += u * J[k1] * J[k2]; } } } }
+                    if (!p && b > 0) gn = std::max(1e-3, a / b); }
+            } });
+            cv::Matx44d HH = cv::Matx44d::zeros(); cv::Vec4d BB(0, 0, 0, 0); for (int i = 0; i < n; ++i) { HH += H[i]; BB += B[i]; } for (int a = 0; a < 4; ++a) for (int b = 0; b < a; ++b) HH(a, b) = HH(b, a); if (HH(0, 0) < 1 || HH(1, 1) < 1) break; for (int a = 0; a < 4; ++a) HH(a, a) *= 1.0005;
+            double m = 0; for (double x : co) m += x / n; if (!it) cc = m; cv::Vec4d d = HH.inv() * BB; double L = std::max({std::abs(d[0]), std::abs(d[1]), std::abs(d[2]) * .5, std::abs(d[3]) * .5}); if (!std::isfinite(L)) break; if (L > 2) d *= 2 / L; double z = d[2] / h, q = d[3] / h, cx = w * .5, cy = h * .5;
+            D = Matx33d(1 + z, -q, d[0] - z * cx + q * cy, q, 1 + z, d[1] - q * cx - z * cy, 0, 0, 1) * D; good = m >= cc - .005; if (L < .03) break;
+        }
+        Matx23d Mn = to2(Si * D * S * to3(base)); if (good && cc > .03 && cornerDiff(Mn, base, OW, OH) < 14 / s) { raw[k] = Mn; wt[k] = cc; }
+    }
+    // glatte Bahn: örtliche Parabel über die Nachbarn, Ausreißer verlieren Gewicht
+    vector<double> rw(nn, 1); vector<Matx23d> sm(nn);
+    for (int it = 0; it < 4; ++it) {
+        vector<float> er; for (int k = 0; k < nn; ++k) {
+            Matx33d H = Matx33d::zeros(); Matx23d best; vector<cv::Vec3d> b(6, cv::Vec3d(0, 0, 0)); for (int j = std::max(0, k - 5); j <= std::min(nn - 1, k + 5); ++j) { double x = (node[j] - node[k]) / fv, z = std::abs(x) / (5.5 * std::max(.4, T / fv / 160)); if (z >= 1) continue; double u = std::pow(1 - z * z * z, 3) * (wt[j] + 1e-4) * rw[j]; cv::Vec3d p(1, x, x * x); H += Matx33d(p[0] * p[0], p[0] * p[1], p[0] * p[2], p[1] * p[0], p[1] * p[1], p[1] * p[2], p[2] * p[0], p[2] * p[1], p[2] * p[2]) * u; for (int q = 0; q < 6; ++q) b[q] += p * (u * raw[j].val[q]); }
+            for (int q = 0; q < 3; ++q) H(q, q) += 1e-9; Matx33d I = H.inv(); for (int q = 0; q < 6; ++q) sm[k].val[q] = (I * b[q])[0]; er.push_back(float(cornerDiff(sm[k], raw[k], OW, OH))); }
+        double md = std::max(.15, double(medianOf(er))); for (int k = 0; k < nn; ++k) { double e = er[k] / (4 * md); rw[k] = e >= 1 ? 1e-3 : (1 - e * e) * (1 - e * e); }
+    }
+    R.t = node; R.M = sm;
 }
 }  // namespace
 
@@ -486,7 +637,33 @@ std::shared_ptr<Model> alignVideo(const string& video, const string& ref, const 
         if (segs.empty()) throw NotFound("Das Overlay-Video passt zeitlich nirgends sicher zum Video.");
         Matx23d M0 = M; int dt = 0; quality = refineVideo(sv, so, idx, VW, VH, OW, OH, M, cs.flip, dt, c.sub(.55 + .15 * rnd, .65 + .15 * rnd)); if (!dt && cornerDiff(M, M0, OW, OH) < 1) break;
     }
-    if (quality < 0.12) throw NotFound("Das angegebene Overlay-Video wurde nicht sicher wiedererkannt.");
+    // Bewegt sich das Overlay im Clip?
+    Track tr = trackDrift(sv, so, idx, segs, fv, segs[0].slope, VW, VH, OW, OH, M, cs.flip, c.sub(.75, .8)); 
+    auto segs0 = segs; auto idx0 = idx; auto nom0 = nom; double slope0 = slope;
+    if (tr.on) {                                     // Zeitgerade aus den verfolgten Fenstern neu bestimmen (Zoom täuscht falsches Tempo vor)
+        vector<double> cand = nominalSlopes(fv, fo, 1); for (double x : nom) cand.push_back(x); for (double x : {.5, .75, .8, .9, 1.1, 1.25, 1.5, 2.0}) for (double y : nominalSlopes(fv, fo, x)) cand.push_back(y);
+        // Abschnitte auf den verfolgten Bereich ausdehnen
+        for (size_t i = 0; i < tr.t.size(); ++i) { int t = int(tr.t[i]), b = -1, bd = 1 << 30; for (int g = 0; g < int(segs.size()); ++g) { int d = t < segs[g].t0 ? segs[g].t0 - t : t >= segs[g].t1 ? t - segs[g].t1 + 1 : 0; if (d < bd) { bd = d; b = g; } } if (bd > 0) { int lo = b ? segs[b - 1].t1 : 0, hi = b + 1 < int(segs.size()) ? segs[b + 1].t0 : T; segs[b].t0 = std::max(lo, std::min(segs[b].t0, t - int(.4 * fv))); segs[b].t1 = std::min(hi, std::max(segs[b].t1, t + int(.4 * fv))); } }
+        // Zeitgerade: Kandidaten aus den Fenstern, entschieden wird am Bild selbst (ruhige Szenen täuschen einzelne Fenster)
+        double sc = std::min(1.0, 400.0 / std::max(VW, VH)); int w = int(VW * sc), h = int(VH * sc);
+        for (auto& g : segs) {
+            vector<double> t, k; for (size_t i = 0; i < tr.t.size(); ++i) if (tr.t[i] >= g.t0 && tr.t[i] < g.t1) { t.push_back(tr.t[i]); k.push_back(tr.tau[i] + .5); } if (t.size() < 3) continue;
+            struct L { double s, b, v; }; vector<L> ln{{g.slope, g.icpt, 0}}; for (double sl : cand) { vector<float> r0; for (size_t i = 0; i < t.size(); ++i) r0.push_back(float(k[i] - sl * t[i])); for (double q2 : {.1, .25, .4, .5, .6, .75, .9}) { auto r1 = r0; double b = quantile(r1, q2); bool dup = false; for (auto& l : ln) dup |= std::abs(l.s - sl) < 1e-4 && std::abs(l.b - b) < 1.0; if (!dup) ln.push_back({sl, b, 0}); } }
+            for (int ti : linspaceIdx(g.t0, g.t1 - 1, 40)) { c.check(); Mat fr = sv.get(ti); if (fr.empty()) continue; Mat dv = detail(gray(resizeTo(fr, Size(w, h)))); Matx23d A = to2(scaleM(w, h, VW, VH) * to3(trackAt(tr, ti))); std::map<int, double> val; for (auto& l : ln) { int x = int(std::floor(l.s * ti + l.b + 1e-6)); if (x >= 0 && x < K) val[x] = 0; } for (auto& [x, y] : val) { Mat o2 = so.get(x); if (o2.empty()) continue; Mat e = detail(gray(warpOverlay(o2, A, Size(w, h), cs.flip))); y = dv.dot(e) / (cv::norm(e) + 1e-6); } for (auto& l : ln) { int x = int(std::floor(l.s * ti + l.b + 1e-6)); auto it = val.find(x); if (it != val.end()) l.v += it->second; } }
+            double bv = -1e18; for (auto& l : ln) { double v = l.v * (std::abs(l.s / cand[0] - 1) < .02 ? 1.03 : 1.0); if (v > bv) { bv = v; g.slope = l.s; g.icpt = l.b; } }
+        }
+        slope = segs[0].slope; nom = nominalSlopes(fv, fo, slope * fv / fo); for (auto& g : segs) for (int t = g.t0; t < g.t1; ++t) { int k = g.tau(t); idx[t] = k >= 0 && k < K ? k : -1; }
+        // bis zum Clip-Rand fortsetzen, falls dort nur die Lage nicht mehr gepasst hat
+        if (segs.size() == 1) { auto& g = segs[0]; if (g.t0 < 1.5 * fv) g.t0 = 0; if (g.t1 > T - 1.5 * fv) g.t1 = T; for (int t = g.t0; t < g.t1; ++t) { int k = g.tau(t); idx[t] = k >= 0 && k < K ? k : -1; } }
+    }
+    if (tr.on) {                                     // Gegenprobe: Passt die bewegte Lage wirklich besser als eine feste? (sonst war es nur Messrauschen)
+        double sc = std::min(1.0, 720.0 / std::max(VW, VH)), a = 0, b = 0; int w = int(VW * sc), h = int(VH * sc); Matx33d S = scaleM(w, h, VW, VH); Mat mk = overlayMask(OW, OH, to2(S * to3(M)), Size(w, h)) > .9, mf; mk.convertTo(mf, CV_32F, 1 / 255.0);
+        for (int t : linspaceIdx(0, T - 1.0, 60)) { if (idx0[t] < 0 && idx[t] < 0) continue; c.check(); Mat fr = sv.get(t); if (fr.empty()) continue; Mat dv = detail(gray(resizeTo(fr, Size(w, h))), .8, 3, 8).mul(mf); auto sco = [&](int k, const Matx23d& A) { Mat o2 = k < 0 ? Mat() : so.get(k); if (o2.empty()) return 0.0; Mat e = detail(gray(warpOverlay(o2, to2(S * to3(A)), Size(w, h), cs.flip)), .8, 3, 8).mul(mf); return dv.dot(e) / (cv::norm(e) + 1e-6); }; a += sco(idx0[t], M); b += sco(idx[t], trackAt(tr, t)); }
+        if (b < 1.06 * a) { tr.on = false; segs = segs0; idx = idx0; nom = nom0; slope = slope0; }
+    }
+    if (tr.on) for (int k = 0; k < 2; ++k) polishTrack(tr, sv, so, idx, fv, VW, VH, OW, OH, cs.flip, k ? 4 : 8, c.sub(.79 + .005 * k, .795 + .005 * k));
+    if (tr.on) quality = std::max(quality, tr.q); if (quality < 0.12) throw NotFound("Das angegebene Overlay-Video wurde nicht sicher wiedererkannt.");
+    auto Mt = [&](int t) { return tr.on ? trackAt(tr, t) : M; };
     const int ext = 35, NO = -1000000; vector<int> lines(T, NO);
     for (auto& s : segs) for (int t = std::max(0, s.t0 - ext); t < std::min(T, s.t1 + ext); ++t) if (idx[t] < 0 || (t >= s.t0 && t < s.t1)) lines[t] = s.tau(t);
     auto valid = [&](int t) { return lines[t] >= 2 && lines[t] < K - 2; }; vector<int> on; for (int t = 0; t < T; ++t) if (idx[t] >= 0 && valid(t)) on.push_back(t);
@@ -499,9 +676,9 @@ std::shared_ptr<Model> alignVideo(const string& video, const string& ref, const 
     int lw = VW >= VH ? 80 : std::max(24, 80 * VW / VH), lh = std::max(24, int(std::lround(double(lw) * VH / VW))); vector<std::array<float, 5>> tab(n); vector<Mat> SV(n); vector<std::array<Mat, 5>> SO(n);
     for (int i = 0; i < n; ++i) {
         if (i % 8 == 0) { c.check(); c(.8 + .17 * i / n, "Messe Zeit und Deckkraft … " + std::to_string(i) + "/" + std::to_string(n)); }
-        tab[i].fill(NAN); Mat fr = sv.get(ts[i]); if (fr.empty()) continue; SV[i] = resizeTo(f32(resizeTo(fr, Size(w, h))), Size(lw, lh)); Mat dv = detail(gray(resizeTo(fr, Size(w, h))), 0.8, 3, 8).mul(mk);
+        Matx23d Ai = tr.on ? to2(scaleM(w, h, VW, VH) * to3(Mt(ts[i]))) : A; tab[i].fill(NAN); Mat fr = sv.get(ts[i]); if (fr.empty()) continue; SV[i] = resizeTo(f32(resizeTo(fr, Size(w, h))), Size(lw, lh)); Mat dv = detail(gray(resizeTo(fr, Size(w, h))), 0.8, 3, 8).mul(mk);
         Mat ov[5]; for (int d = 0; d < 5; ++d) ov[d] = so.get(lines[ts[i]] + d - 2);
-        cv::parallel_for_({0, 5}, [&](const cv::Range& r) { for (int d = r.start; d < r.end; ++d) { if (ov[d].empty()) continue; Mat q = warpOverlay(ov[d], A, Size(w, h), cs.flip), e = detail(gray(q), 0.8, 3, 8).mul(mk); tab[i][d] = float(e.dot(dv) / (cv::norm(e) + 1e-6)); SO[i][d] = resizeTo(f32(q), Size(lw, lh)); } });
+        cv::parallel_for_({0, 5}, [&](const cv::Range& r) { for (int d = r.start; d < r.end; ++d) { if (ov[d].empty()) continue; Mat q = warpOverlay(ov[d], Ai, Size(w, h), cs.flip), e = detail(gray(q), 0.8, 3, 8).mul(mk); tab[i][d] = float(e.dot(dv) / (cv::norm(e) + 1e-6)); SO[i][d] = resizeTo(f32(q), Size(lw, lh)); } });
     }
     Mat lm = resizeTo(om, Size(lw, lh)) > 0.995, lmE; cv::erode(lm, lmE, Mat::ones(3, 3, CV_8U), {-1, -1}, 1, cv::BORDER_CONSTANT, cv::Scalar(255));
     auto fin = [&](int i) { for (float x : tab[i]) if (!std::isfinite(x)) return false; return true; };
@@ -512,8 +689,20 @@ std::shared_ptr<Model> alignVideo(const string& video, const string& ref, const 
         Seg f = fitLine(g.t0, g.t1, tt, tp, kp, slope, nom, [&](int p, int tau) { int i = sel[p], d = tau - lines[ts[i]] + 2; return d >= 0 && d < 5 ? tab[i][d] : -1.f; }); f.score = g.score; ns.push_back(f);
     }
     vector<int> pick(n, -1); for (auto& g : ns) for (int i = 0; i < n; ++i) if (pick[i] < 0 && ts[i] >= g.t0 - ext && ts[i] < g.t1 + ext) { int d = g.tau(ts[i]) - lines[ts[i]] + 2; if (d >= 0 && d < 5 && !SO[i][d].empty()) pick[i] = d; }
+    Tone tone; bool hasTone = false; Mat lm0, lmE0; cv::Rect region; {
+        vector<int> tw; for (int i : linspaceIdx(0, n - 1.0, 40)) if (pick[i] >= 0 && idx[ts[i]] >= 0) tw.push_back(ts[i]); uniq(tw); std::map<int, int> tau; for (int i = 0; i < n; ++i) if (pick[i] >= 0) tau[ts[i]] = lines[ts[i]] + pick[i] - 2;
+        region = windowFrom(sv, tw, [&](int t) { Mat o = so.get(tau[t]); return o.empty() ? o : warpOverlay(o, Mt(t), Size(VW, VH), cs.flip); }, overlayMask(OW, OH, M, Size(VW, VH)), VW, VH, c, &tone, &hasTone);
+        lm0 = lm.clone(); lmE0 = lmE.clone(); if (!region.empty()) { Mat r = Mat::zeros(VH, VW, CV_8U); r(region).setTo(255); Mat f; r.convertTo(f, CV_32F, 1 / 255.0); Mat q = resizeTo(f, Size(lw, lh)) > .995; lm &= q; lmE &= q; }
+    }
     vector<Mat> V3, O3; for (int i = 0; i < n; ++i) if (pick[i] >= 0 && idx[ts[i]] >= 0 && fin(i)) { V3.push_back(SV[i]); O3.push_back(SO[i][pick[i]]); }
-    if (V3.size() < 4) throw NotFound("Zu wenige gemeinsame Frames."); Photo ph = photometry(V3, O3, lmE);
+    if (V3.size() < 4) throw NotFound("Zu wenige gemeinsame Frames."); auto toned = [&](const Mat& x) { return Mat(cv::min(cv::max(applyTone(x, tone), 0), 255)); }; Photo ph;
+    if (!region.empty()) {                           // Gegenprobe: Im Fenster muss wirklich gemischt sein, sonst war es nur dunkler Inhalt
+        vector<Mat> O4 = O3; if (hasTone) for (auto& x : O4) x = toned(x); ph = cv::countNonZero(lmE) > 40 ? photometry(V3, O4, lmE) : Photo();
+        if (ph.a > .9f || ph.a < .02f) { region = cv::Rect(); hasTone = false; lm = lm0; lmE = lmE0; } else if (hasTone) for (auto& a : SO) for (auto& o2 : a) if (!o2.empty()) o2 = toned(o2);
+    }
+    if (region.empty()) { hasTone = false; ph = photometry(V3, O3, lmE); }
+    if (hasTone) ph.color = cv::Matx33f::eye();
+    else if (!ph.screen && ph.color == cv::Matx33f::eye() && toneFromEdges(V3, O3, lmE, ph.a, tone)) { hasTone = true; for (auto& a : SO) for (auto& o2 : a) if (!o2.empty()) o2 = cv::min(cv::max(applyTone(o2, tone), 0), 255); }
     vector<double> per(T, NAN); vector<float> pa; for (int i = 0; i < n; ++i) if (pick[i] >= 0) { vector<float> x, y; dpairs(mean3(SO[i][pick[i]]), mean3(SV[i]), lm, x, y); double ax = 0; for (float q : x) ax += std::abs(q); if (x.size() > 50 && ax / x.size() > 0.3) { per[ts[i]] = robustSlope(x, y, 0.3, ph.an / 2); if (idx[ts[i]] >= 0) pa.push_back(float(per[ts[i]])); } }
     double aref = pa.empty() ? ph.an : medianOf(pa); if (aref <= 0) aref = ph.an;
     auto m = std::make_shared<Model>(); m->index.assign(T, -1); m->gain.assign(T, 0);
@@ -528,8 +717,18 @@ std::shared_ptr<Model> alignVideo(const string& video, const string& ref, const 
     for (size_t j = 0; j + 1 < on.size(); ++j) { int p = on[j], r = on[j + 1]; if (r - p < 2 || r - p > 5 || m->gain[p] <= .9f || m->gain[r] <= .9f) continue;
         for (int t = p + 1; t < r; ++t) { int fw = int(std::lround(m->index[p] + (t - p) * slope)), bw = int(std::lround(m->index[r] - (r - t) * slope)); Mat fr = sv.get(t); double bst = -1e18; int bi = std::clamp(fw, 0, K - 1); std::set<int> cand; for (int x : {fw, bw, fw - 1, bw + 1}) cand.insert(std::clamp(x, 0, K - 1));
             if (!fr.empty()) { Mat dv = detail(gray(resizeTo(fr, Size(w, h)))); for (int x : cand) { Mat o2 = so.get(x); if (o2.empty()) continue; Mat e = detail(gray(warpOverlay(o2, A, Size(w, h), cs.flip))); double z = dv.dot(e) / (cv::norm(e) + 1e-6); if (z > bst) { bst = z; bi = x; } } } m->index[t] = bi; m->gain[t] = 1; } }
-    m->W = VW; m->H = VH; m->OW = OW; m->OH = OH; m->alpha = ph.a; m->screen = ph.screen; m->color = ph.color; m->M = M; m->flip = cs.flip; m->adaptive = true; m->kind = "ref-video"; m->source = std::make_shared<FrameSource>(ref, 4);
-    vector<float> sl; for (auto& g : ns) sl.push_back(float(g.slope)); m->tempo = medianOf(sl) * fv / fo; c(.98, "Messe Detailverlust durch Kompression …"); measureBands(video, *m); m->source = m->source->session(false); c(1, "Fertig"); return m;
+    // Harte Schnitte in der Vorlage: Dort zählt jedes einzelne Bild, sonst bleibt das Overlay einen Frame lang stehen
+    {
+        vector<uchar> cut(K, 0); for (int k = 1; k < K; ++k) { double d = 0; size_t n3 = size_t(o.h) * o.w; const uchar *a = o.d.data() + (k - 1) * n3, *b = a + n3; for (size_t i = 0; i < n3; ++i) d += std::abs(double(a[i]) - double(b[i])); if (d / n3 > 10) cut[k] = 1; }
+        for (int t = 0; t < T; ++t) {
+            int k = m->index[t]; if (k < 0 || m->gain[t] < .5f) continue; bool near = false; for (int d = -1; d <= 2; ++d) near |= k + d > 0 && k + d < K && cut[k + d]; if (!near) continue; c.check(); Mat fr = sv.get(t); if (fr.empty()) continue;
+            Matx23d At = to2(scaleM(w, h, VW, VH) * to3(Mt(t))); Mat dv = detail(gray(resizeTo(fr, Size(w, h))), .8, 3, 8).mul(mk); double e0 = 0, be = 1e18, mx = 0; int bk = k;
+            for (int d : {0, -1, 1, -2, 2}) { int x = k + d; if (x < 0 || x >= K) continue; bool cross = !d; for (int q = std::min(k, x) + 1; q <= std::max(k, x); ++q) cross |= cut[q] != 0; if (!cross) continue; Mat o2 = so.get(x); if (o2.empty()) continue; Mat e = detail(gray(warpOverlay(o2, At, Size(w, h), cs.flip)), .8, 3, 8).mul(mk); double ee = double(ph.a) * ph.a * e.dot(e), z = ee - 2 * ph.a * dv.dot(e); mx = std::max(mx, ee); if (!d) e0 = z; if (z < be) { be = z; bk = x; } }
+            if (be < e0 - .35 * mx) m->index[t] = bk;
+        }
+    }
+    m->W = VW; m->H = VH; m->OW = OW; m->OH = OH; m->alpha = ph.a; m->screen = ph.screen; m->color = ph.color; m->M = M; m->region = region; m->tone = tone; m->hasTone = hasTone; if (tr.on) { m->moving = true; for (int t = 0; t < T; ++t) m->warps.push_back(Mt(t)); } m->flip = cs.flip; m->adaptive = true; m->timeMix = true; m->kind = "ref-video"; m->source = std::make_shared<FrameSource>(ref, 4);
+    vector<float> sl; for (auto& g : ns) sl.push_back(float(g.slope)); m->tempo = medianOf(sl) * fv / fo; c(.97, "Messe Detailverlust durch Kompression …"); probeMix(video, *m); measureBands(video, *m); m->source = m->source->session(false); c(1, "Fertig"); return m;
 }
 
 // Standbild als Referenz: dieselbe Kette, nur ohne Zeitachse
@@ -538,7 +737,7 @@ std::shared_ptr<Model> alignImage(const string& video, const Mat& img, const Ctx
     Mat og = gray(bgr); if (!am.empty()) { Mat f = f32(og); f = f.mul(am) + 128 * (1 - am); f.convertTo(og, CV_8U); }
     double kk = 192.0 / std::max(VW, VH); Size sz(std::max(16, int(std::lround(VW * kk))), std::max(16, int(std::lround(VH * kk)))); Stack v = readSmall(video, sz, c.sub(0, .25), "Lies Video"); int T = v.T; double k = double(sz.width) / VW;
     auto ids = linspaceIdx(0, T - 1.0, std::min(T, 240)); FStack f = features(v, ids, false); vector<const float*> rows; for (int i = 0; i < f.T; ++i) rows.push_back(f.p(i)); auto med = temporalMedian(rows.data(), f.T, f.n()); FStack V(1, f.h, f.w); V.d.assign(med.begin(), med.end());
-    Coarse best; vector<Placement> pl = placements(VW, VH, OW, OH); double base = std::min(double(VW) / OW, double(VH) / OH); size_t nf = pl.size(); for (int i = 0; i < 64; ++i) { double s = base * 1.45 * std::pow(0.1 / 1.45, i / 63.0); pl.push_back({"frei", s, s}); }
+    Coarse best; vector<Placement> pl = placements(VW, VH, OW, OH); double base = std::min(double(VW) / OW, double(VH) / OH); size_t nf = pl.size(); for (int i = 0; i < 96; ++i) { double s = base * 4.2 * std::pow(0.1 / 4.2, i / 95.0); pl.push_back({"frei", s, s}); }
     std::unique_ptr<Corr3D> corr; const double zok = 14;
     auto test = [&](const Placement& p, bool flip) { Coarse r; Size s2(std::max(6, int(std::lround(OW * p.sx * k))), std::max(6, int(std::lround(OH * p.sy * k)))); Mat a = og; if (flip) cv::flip(og, a, 1); Mat d = detail(resizeTo(a, s2, s2.width < OW ? cv::INTER_AREA : cv::INTER_LINEAR)); FStack O(1, s2.height, s2.width); d.copyTo(O.at(0)); if (!corr || !corr->fits(1, O.h, O.w)) { corr.reset(); corr = std::make_unique<Corr3D>(V, 1, O.h, O.w); } auto z = corr->search(O, 1); double ax = s2.width / k / OW, ay = s2.height / k / OH; r.z = z[0]; r.name = p.name; r.flip = flip; r.pl = p; r.M = Matx23d(ax, 0, z[3] / k + (ax - 1) / 2, 0, ay, z[2] / k + (ay - 1) / 2); return r; };
     for (bool flip : {false, true}) for (size_t i = 0; i < pl.size(); ++i) { c.check(); if (flip && !i && best.z >= zok) break; if (i == nf && best.z >= zok) break; c(.25 + .25 * (i + flip * pl.size()) / (2.0 * pl.size()), "Suche das Bild im Video …"); auto r = test(pl[i], flip); if (r.z > best.z) best = r; }
@@ -552,6 +751,7 @@ std::shared_ptr<Model> alignImage(const string& video, const Mat& img, const Ctx
     m->index.assign(T, 0); m->gain.assign(T, 1);
     // Abschnitte ohne Overlay (davor/danach) finden
     { Mat o = detail(gray(resizeTo(warpOverlay(bgr, M, Size(VW, VH), best.flip), sz))), mm; Mat(resizeTo(m->mask(), sz) > 0.9).convertTo(mm, CV_32F, 1 / 255.0); o = o.mul(mm); vector<float> g(T); cv::parallel_for_({0, T}, [&](const cv::Range& r) { for (int t = r.start; t < r.end; ++t) g[t] = float(detail(v.at(t)).dot(o)); }); auto t = g; double lv = quantile(t, 0.7); auto s = medianFilter(g, 13); for (int i = 0; i < T;) { int j = i; bool off = s[i] < 0.2 * lv; while (j < T && (s[j] < 0.2 * lv) == off) ++j; if (off && lv > 0 && j - i >= 12) for (int x = i; x < j; ++x) { m->index[x] = -1; m->gain[x] = 0; } i = j; } }
+    { vector<int> tw; for (int t : pick) if (m->index[t] >= 0) tw.push_back(t); uniq(tw); Mat full = warpOverlay(bgr, M, Size(VW, VH), best.flip), cov = m->mask().clone(); FrameSource s3(video); cv::Rect rg = windowFrom(s3, tw, [&](int) { return full; }, cov, VW, VH, c); if (!rg.empty()) { auto m2 = std::make_shared<Model>(); m2->W = VW; m2->H = VH; m2->OW = OW; m2->OH = OH; m2->M = M; m2->flip = m->flip; m2->refMask = m->refMask; m2->region = rg; m2->index = m->index; m2->gain = m->gain; m = m2; } }
     Mat ow = resizeTo(f32(warpOverlay(bgr, M, Size(VW, VH), best.flip)), Size(lw, lh)), lm = resizeTo(m->mask(), Size(lw, lh)) > 0.99; { vector<Mat> q; for (size_t i = 0; i < SV.size(); ++i) if (m->index[tt[i]] >= 0) q.push_back(SV[i]); if (q.size() < 6) throw NotFound("Das Bild ist nur ganz kurz zu sehen."); SV = q; } vector<Mat> O3(SV.size(), ow); Photo ph = photometry(SV, O3, lm);
     m->alpha = ph.a; m->screen = ph.screen; m->color = ph.color; m->adaptive = true; m->kind = "ref-bild"; m->source = std::make_shared<StillSource>(bgr); if (ph.a < .03f) throw NotFound("Das angegebene Bild wurde in diesem Video nicht gefunden.");
     measureBands(video, *m); c(1, "Fertig"); return m;

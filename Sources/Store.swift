@@ -12,6 +12,7 @@ struct Clip: Identifiable, Equatable {
     var alpha: Double = 0          // Regler
     var strength: Double = 1
     var denoise: Double = 0.5
+    var crop = true                // nur wirksam, wenn der Inhalt in einem Fenster liegt
     var exported: URL?
     var savedToPhotos = false
 
@@ -23,7 +24,7 @@ struct Clip: Identifiable, Equatable {
     var duration: Double { info.fps > 0 ? Double(info.frames) / info.fps : 0 }
     static func == (a: Clip, b: Clip) -> Bool {
         a.id == b.id && a.result === b.result && a.alpha == b.alpha && a.strength == b.strength
-            && a.denoise == b.denoise && a.exported == b.exported && a.savedToPhotos == b.savedToPhotos && a.thumb === b.thumb
+            && a.denoise == b.denoise && a.crop == b.crop && a.exported == b.exported && a.savedToPhotos == b.savedToPhotos && a.thumb === b.thumb
     }
 }
 
@@ -142,6 +143,7 @@ final class Store: ObservableObject {
             clips[i].alpha = Double(r.alpha)
             clips[i].strength = 1
             clips[i].denoise = 0.5
+            clips[i].crop = true
         }
         if clips.contains(where: { $0.result?.approximate == true }) {
             alert = "Bei mindestens einem Clip liegt ein bewegtes Overlay, das sich nicht wiederholt. Dann lassen sich nur stehende Teile abschwächen.\n\nBesser wird es mit dem Original-Overlay (Länge egal) oder mit mindestens 3 Clips, die dasselbe Overlay haben."
@@ -164,7 +166,7 @@ final class Store: ObservableObject {
             let pre = list.count > 1 ? "[\(n + 1)/\(list.count)] " : ""
             guard await work({ prog in
                 try eng.exportVideo(c.path, to: dst.path, alpha: c.alphaParam, strength: Float(c.strength),
-                                    denoise: Float(c.denoise)) { p, m in prog(p, pre + m) }
+                                    denoise: Float(c.denoise), crop: c.crop) { p, m in prog(p, pre + m) }
             }) else { return }
             var saved = false
             if toPhotos {

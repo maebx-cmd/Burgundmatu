@@ -119,8 +119,11 @@ void robustGrad(const std::function<const uchar*(int, int)>& row, int T, int H, 
                 Mat* lo = nullptr, Mat* hi = nullptr);
 void shrinkGradients(Mat& gx, Mat& gy, const Mat& sx, const Mat& sy, int T, float k);
 double robustSlope(const vector<float>& x, const vector<float>& y, double floor_ = 0.3, double g0 = NAN);
+using Tone = cv::Matx<float, 3, 5>;
+Mat applyTone(const Mat& o, const Tone& t);        // 32FC3
 vector<Mat> bands(const Mat& img, Mat& low);
 void measureBands(const string& video, Model& m);
+void probeMix(const string& video, Model& m);
 Mat edgeBand(const Mat& C);
 vector<float> channelQuantiles(const Mat& m3, double q);  // je Kanal
 

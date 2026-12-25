@@ -53,6 +53,7 @@ struct DetailView: View {
                         row("Deckkraft", $store.clips[i].alpha, 0.01...0.95)
                         row("Overlay-Stärke", $store.clips[i].strength, 0.5...1.5)
                         row("Entrauschen", $store.clips[i].denoise, 0...1)
+                        if c.result?.windowed == true { Toggle("Auf den Inhalt zuschneiden", isOn: $store.clips[i].crop).font(.subheadline) }
                         HStack(alignment: .top) {
                             Text("Bleiben Konturen sichtbar, Stärke erhöhen. Wirken sie umgekehrt, verringern.").font(.caption).foregroundStyle(.secondary)
                             Spacer()
@@ -83,6 +84,7 @@ struct DetailView: View {
         .onChange(of: frame) { refresh(60) }
         .onChange(of: view) { refresh(0) }
         .onChange(of: [c.alpha, c.strength, c.denoise]) { refresh(60) }
+        .onChange(of: c.crop) { refresh(0) }
         .onChange(of: store.busy) { if !store.busy { refresh(0) } }
     }
 
@@ -102,7 +104,7 @@ struct DetailView: View {
             if ms > 0 { try? await Task.sleep(for: .milliseconds(ms)) }
             guard !Task.isCancelled else { return }
             let im = await Task.detached(priority: .userInitiated) {
-                eng.preview(c.path, frame: f, view: v, alpha: c.alphaParam, strength: Float(c.strength), denoise: Float(c.denoise))
+                eng.preview(c.path, frame: f, view: v, alpha: c.alphaParam, strength: Float(c.strength), denoise: Float(c.denoise), crop: c.crop)
             }.value
             if !Task.isCancelled, let im { image = im }
         }

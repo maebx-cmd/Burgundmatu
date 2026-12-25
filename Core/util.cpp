@@ -360,6 +360,19 @@ static Mat denoiseF(const Mat& f, const Mat& band, double meanA, float dn) {
     });
     return o;
 }
+// Buntes Rauschen: Farbe ist im Video nur halb aufgelöst und stark komprimiert, beim Zurückrechnen wird
+// das zu farbigen Flecken. Die Farbanteile werden an den Helligkeitskanten entlang geglättet.
+static Mat denoiseColor(const Mat& f, float dn) {
+    int W = f.cols, H = f.rows; Mat y; cv::cvtColor(f, y, cv::COLOR_BGR2YCrCb); vector<Mat> ch; cv::split(y, ch); Size hs(std::max(1, W / 2), std::max(1, H / 2)); int r = std::max(2, int(std::lround(std::min(W, H) / 190.0))); Size k(2 * r + 1, 2 * r + 1);
+    Mat G = resizeTo(ch[0], hs), mg, vg; cv::boxFilter(G, mg, -1, k); cv::boxFilter(G.mul(G), vg, -1, k); vg -= mg.mul(mg); vg += 60.0 * std::max(.1f, dn * 2);
+    for (int c : {1, 2}) { Mat p = resizeTo(ch[c], hs), mp, a, b; cv::boxFilter(p, mp, -1, k); cv::boxFilter(G.mul(p), a, -1, k); a = (a - mg.mul(mp)) / vg; b = mp - a.mul(mg); cv::boxFilter(a, a, -1, k); cv::boxFilter(b, b, -1, k); a = resizeTo(a, f.size(), cv::INTER_LINEAR); b = resizeTo(b, f.size(), cv::INTER_LINEAR); float m = std::min(1.f, dn * 2.f); ch[c] = ch[c] * (1 - m) + (a.mul(ch[0]) + b) * m; }
+    cv::merge(ch, y); Mat o; cv::cvtColor(y, o, cv::COLOR_YCrCb2BGR); return o;
+}
+Mat applyTone(const Mat& o, const Tone& t) {
+    Mat r(o.size(), CV_32FC3);
+    cv::parallel_for_({0, o.rows}, [&](const cv::Range& g) { for (int y = g.start; y < g.end; ++y) { const float* p = o.ptr<float>(y); float* q = r.ptr<float>(y); for (int x = 0; x < o.cols; ++x, p += 3, q += 3) { float l = .114f * p[0] + .587f * p[1] + .299f * p[2]; for (int c = 0; c < 3; ++c) { float v = p[c], n = v / 255; q[c] = t(c, 0) * v + t(c, 1) * v * n + t(c, 2) * v * n * n + t(c, 3) * l + t(c, 4); } } } });
+    return r;
+}
 
 std::shared_ptr<Model> Model::session(bool fast) const {
     auto m = std::make_shared<Model>(*this);
@@ -370,6 +383,7 @@ Mat Model::mask() {
     if (mask_.empty()) {
         mask_ = overlayMask(OW, OH, M, Size(W, H));
         if (!refMask.empty()) { Mat a; cv::warpAffine(refMask, a, M, Size(W, H), cv::INTER_LINEAR, cv::BORDER_REPLICATE); mask_ = mask_.mul(a); }
+        if (!region.empty()) { Mat r = Mat::zeros(H, W, CV_32F); mask_(region).copyTo(r(region)); mask_ = r; }
     }
     return mask_;
 }
@@ -385,13 +399,20 @@ const vector<Mat>& Model::inner() {
     }
     return inner_;
 }
-Mat Model::overlayAt(int i) {
+Mat Model::maskAt(int i) {
+    if (!moving || i < 0 || i >= int(warps.size())) return mask();
+    Mat m = overlayMask(OW, OH, warps[i], Size(W, H));
+    if (!region.empty()) { Mat r = Mat::zeros(H, W, CV_32F); m(region).copyTo(r(region)); m = r; }
+    return m;
+}
+Mat Model::overlayAt(int i, int off) {
     if (!C.empty()) return cv::min(cv::max(Mat(C / std::max(alpha, 0.02f)), 0), 255);
     if (i < 0 || i >= int(index.size()) || index[i] < 0 || gain[i] <= 0.004f) return {};
-    Mat o = source->get(index[i]);
+    Mat o = source->get(index[i] + off);
     if (o.empty()) return {};
     o = f32(warpOverlay(o, warps.empty() ? M : warps[i], Size(W, H), flip));
     if (cv::norm(color - cv::Matx33f::eye(), cv::NORM_INF) > 1e-4) { Mat t; cv::transform(o, t, color); o = cv::min(cv::max(t, 0), 255); }
+    if (hasTone) o = cv::min(cv::max(applyTone(o, tone), 0), 255);
     return o;
 }
 Mat Model::overlayImage(int i) {
@@ -401,36 +422,33 @@ Mat Model::overlayImage(int i) {
     o.convertTo(r, CV_8U); return r;
 }
 Mat Model::adapt(const Mat& frame, const Mat& o, float a) {
-    Mat go = gray(o), gv = f32(gray(frame)), low, d1, d2;
-    auto b3 = bands(o, low), bo = bands(go, d1), bv = bands(gv, d2);
-    auto& in = inner();
-    Mat scr;
-    if (screen) {
-        Mat f0 = 255 - (255 - gv) / cv::max(1 - go * (a / 255), 0.05);
-        scr = cv::min(cv::max(1 - blur(f0, 6) / 255, 0), 1);
+    // Helligkeit und Farbe getrennt: 4:2:0 und Kompression schwächen Farbdetails viel stärker ab
+    Mat yo, yv; cv::cvtColor(o, yo, cv::COLOR_BGR2YCrCb); cv::cvtColor(f32(frame), yv, cv::COLOR_BGR2YCrCb); vector<Mat> co, cv_; cv::split(yo, co); cv::split(yv, cv_); auto& in = inner(); const double sg[4] = {8, 7, 6, 5};
+    Mat scr; if (screen) { Mat f0 = 255 - (255 - cv_[0]) / cv::max(1 - co[0] * (a / 255), 0.05); scr = cv::min(cv::max(1 - blur(f0, 6) / 255, 0), 1); }
+    for (int c = 0; c < 3; ++c) {
+        Mat low, d2; auto bo = bands(co[c], low), bv = bands(cv_[c], d2); Mat res = low;
+        for (int l = 3; l >= 0; --l) {
+            double g0 = c ? bandC[l] : band[l]; Mat up; cv::pyrUp(res, up, bo[l].size());
+            if (c && l == 0) { res = up + bo[l] * g0; continue; }        // feinste Farbstufe ist im Video nicht messbar
+            Mat x = bo[l] * a, y = bv[l]; if (screen) x = x.mul(resizeTo(scr, x.size())); if (!in[l].empty()) { x = x.mul(in[l]); y = y.mul(in[l]); }
+            double s = sg[l]; Mat soo = blur(x.mul(x), s) + 1e-3, soy = blur(x.mul(y), s), e = y - x * g0, rv = blur(e.mul(e), s) + 0.05; double kp = 4 * M_PI * s * s / 5, prior = 1 / std::pow(0.35 * g0 + 0.05, 2);
+            cv::parallel_for_({0, up.rows}, [&](const cv::Range& r) { for (int yy = r.start; yy < r.end; ++yy) { float* u = up.ptr<float>(yy); const float *b = bo[l].ptr<float>(yy), *p = soo.ptr<float>(yy), *q = soy.ptr<float>(yy), *v = rv.ptr<float>(yy); for (int xx = 0; xx < up.cols; ++xx) { double pr = p[xx] * kp / v[xx]; u[xx] += b[xx] * float(std::clamp((q[xx] / p[xx] * pr + g0 * prior) / (pr + prior), 0.0, 1.15)); } } });
+            res = up;
+        }
+        co[c] = res;
     }
-    Mat res = low; const double sg[4] = {8, 7, 6, 5};
-    for (int l = 3; l >= 0; --l) {
-        Mat x = bo[l] * a, y = bv[l];
-        if (screen) x = x.mul(resizeTo(scr, x.size()));
-        if (!in[l].empty()) { x = x.mul(in[l]); y = y.mul(in[l]); }
-        double g0 = band[l], s = sg[l];
-        Mat soo = blur(x.mul(x), s) + 1e-3, soy = blur(x.mul(y), s), e = y - x * g0, rv = blur(e.mul(e), s) + 0.05;
-        double kp = 4 * M_PI * s * s / 5, prior = 1 / std::pow(0.35 * g0 + 0.05, 2);
-        Mat up; cv::pyrUp(res, up, b3[l].size());
-        cv::parallel_for_({0, up.rows}, [&](const cv::Range& r) {
-            for (int yy = r.start; yy < r.end; ++yy) {
-                float* u = up.ptr<float>(yy); const float *b = b3[l].ptr<float>(yy), *p = soo.ptr<float>(yy), *q = soy.ptr<float>(yy), *v = rv.ptr<float>(yy);
-                for (int xx = 0; xx < up.cols; ++xx) {
-                    double pr = p[xx] * kp / v[xx];
-                    float g = float(std::clamp((q[xx] / p[xx] * pr + g0 * prior) / (pr + prior), 0.0, 1.15));
-                    for (int j = 0; j < 3; ++j) u[3 * xx + j] += b[3 * xx + j] * g;
-                }
-            }
-        });
-        res = up;
-    }
-    return cv::min(cv::max(res, 0), 255);
+    Mat m, r; cv::merge(co, m); cv::cvtColor(m, r, cv::COLOR_YCrCb2BGR); return cv::min(cv::max(r, 0), 255);
+}
+// Schnittprogramme blenden beim Umrechnen der Bildrate Nachbarbilder ineinander, und die Zuordnung kann um ein
+// Bild danebenliegen: Anteile von Vor-, Haupt- und Folgebild je Videobild messen.
+static Mat mixTime(const Mat& frame, const Mat o[3], const Mat& mask, int W, int H) {
+    double k = std::min(1.0, 480.0 / std::max(W, H)); Size s(int(W * k), int(H * k)); Mat mk = resizeTo(mask, s), dv = detail(gray(resizeTo(frame, s))), d[3]; Mat w = mk > .98; w.convertTo(w, CV_32F, 1 / 255.0); dv = dv.mul(w);
+    Mat sd = f32(gray(resizeTo(frame, s))); sd = (blur(sd, .7) - blur(sd, 2.5)).mul(w); for (int i = 0; i < 3; ++i) { Mat g = f32(gray(resizeTo(o[i], s))); d[i] = (blur(g, .7) - blur(g, 2.5)).mul(w); }
+    Mat ds = d[1] - d[0], de = d[2] - d[1]; double n1 = ds.dot(ds), n2 = de.dot(de), nn = d[1].dot(d[1]); if (std::max(n1, n2) < 2e-3 * nn || nn < 1) return o[1];       // steht still: egal
+    // robuste Gewichte gegen Inhaltskanten
+    Matx33d A = Matx33d::zeros(); cv::Vec3d b(0, 0, 0), x(0, 0, 0); Mat r = sd - d[1] * .4; double g = sd.dot(d[1]) / nn; if (g <= .02) return o[1];
+    for (int it = 0; it < 6; ++it) { r = it ? Mat(sd - d[0] * x[0] - d[1] * x[1] - d[2] * x[2]) : Mat(sd - d[1] * g); double sc = std::sqrt(r.dot(r) / r.total()) * .7 + .2; Mat q = 1 / (1 + r.mul(r) / (sc * sc)); for (int i = 0; i < 3; ++i) { Mat t = q.mul(d[i]); for (int j = i; j < 3; ++j) A(i, j) = A(j, i) = t.dot(d[j]); b[i] = t.dot(sd); } double lam = .02 * A(1, 1) + 1e-6; Matx33d R = A; for (int i = 0; i < 3; ++i) R(i, i) += lam; cv::Vec3d y = R.inv() * (b + cv::Vec3d(0, lam * g, 0)); for (int i = 0; i < 3; ++i) x[i] = std::max(0.0, y[i]); }
+    double t = x[0] + x[1] + x[2]; if (t < .3 * g) return o[1]; for (int i = 0; i < 3; ++i) x[i] = x[i] / t < .06 ? 0 : x[i]; t = x[0] + x[1] + x[2]; if (x[1] / t > .94) return o[1]; return Mat(o[0] * (x[0] / t) + o[1] * (x[1] / t) + o[2] * (x[2] / t));
 }
 Mat Model::remove(const Mat& frame, int i, float aSet, float strength, float dn) {
     Mat f = f32(frame), out(frame.size(), CV_32FC3), r8;
@@ -443,10 +461,11 @@ Mat Model::remove(const Mat& frame, int i, float aSet, float strength, float dn)
     }
     Mat o = overlayAt(i);
     if (o.empty()) return frame.clone();
+    if (timeMix) { Mat n[3] = {overlayAt(i, -1), o, overlayAt(i, 1)}; for (int q : {0, 2}) if (n[q].empty()) n[q] = o; o = mixTime(frame, n, maskAt(i), W, H); }
     float a = alpha * gain[i];
     if (adaptive && std::min(W, H) >= 64) o = adapt(frame, o, a);
     float rel = aSet >= 0 && alpha > 0 ? aSet / alpha : 1.f;
-    Mat m = mask(), CC(o.size(), CV_32FC3); vector<double> sums(frame.rows, 0);
+    Mat m = maskAt(i), CC(o.size(), CV_32FC3); vector<double> sums(frame.rows, 0);
     cv::parallel_for_({0, frame.rows}, [&](const cv::Range& r) {
         for (int y = r.start; y < r.end; ++y) {
             const float *op = o.ptr<float>(y), *mp = m.ptr<float>(y), *fp = f.ptr<float>(y); float *p = out.ptr<float>(y), *cp = CC.ptr<float>(y);
@@ -463,12 +482,14 @@ Mat Model::remove(const Mat& frame, int i, float aSet, float strength, float dn)
         }
     });
     if (dn > 0) {
-        double mean = std::accumulate(sums.begin(), sums.end(), 0.0) / (double(W) * H);
-        Mat d = denoiseF(out, edgeBand(CC), mean, dn);
+        double mean = std::accumulate(sums.begin(), sums.end(), 0.0) / (region.empty() ? double(W) * H : double(region.area()));
+        Mat d = denoiseColor(denoiseF(out, edgeBand(CC), mean, dn), dn);
         f.copyTo(d, m <= 0);
         out = d;
     }
-    out.convertTo(r8, CV_8U); return r8;
+    out.convertTo(r8, CV_8U);
+    if (!region.empty()) { Mat z = Mat::zeros(r8.size(), r8.type()); r8(region).copyTo(z(region)); r8 = z; }  // außerhalb liegt kein Inhalt
+    return r8;
 }
 
 string Model::describe() const {
@@ -483,9 +504,12 @@ string Model::describe() const {
         if (flip) d += ", gespiegelt";
         if (std::abs(tempo - 1) > 0.02) { snprintf(b, sizeof b, ", Tempo %.2f×", tempo); d += b; }
         if (screen) d += ", Negativ multiplizieren";
+        if (moving) d += ", bewegt/zoomt";
+        if (hasTone) d += ", Farbfilter ausgeglichen";
+        if (!region.empty()) d += ", Inhalt nur im Fenster " + std::to_string(region.width) + "×" + std::to_string(region.height);
         return "Overlay-Video gefunden: " + z + " (" + d + ")";
     }
-    if (kind == "ref-bild") return "Overlay-Bild gefunden (" + d + (flip ? ", gespiegelt" : "") + (screen ? ", Negativ multiplizieren" : "") + ")";
+    if (kind == "ref-bild") return "Overlay-Bild gefunden (" + d + (flip ? ", gespiegelt" : "") + (screen ? ", Negativ multiplizieren" : "") + (region.empty() ? "" : ", Inhalt nur im Fenster " + std::to_string(region.width) + "×" + std::to_string(region.height)) + ")";
     if (kind == "schleife") { snprintf(b, sizeof b, "Schleife erkannt: %.2f s, %.0f Durchläufe (", loopS, loops); return b + d + ")"; }
     if (kind == "gemeinsam") { snprintf(b, sizeof b, "Gleiches Overlay in %d Clips erkannt, deckt %.0f %% dieses Clips ab (", clips, coverage * 100); return b + d + ")"; }
     if (kind == "ebenen") return "Nur Näherung: keine Wiederholung gefunden, stehende Teile werden abgeschwächt (" + d + ")";
@@ -494,20 +518,23 @@ string Model::describe() const {
     return t;
 }
 
+// Zeitmischung kostet drei Overlaybilder je Frame – nur einschalten, wenn sie in diesem Clip wirklich vorkommt
+void probeMix(const string& video, Model& m) {
+    vector<int> on; for (size_t i = 0; i < m.index.size(); ++i) if (m.index[i] > 0 && m.gain[i] > 0.95f) on.push_back(int(i)); m.timeMix = false; if (on.size() < 8) return;
+    FrameSource src(video); m.source = m.source->session(false); int n = 0, hit = 0; auto ids = linspaceIdx(on.size() * .03, on.size() * .97, 24); uniq(ids);
+    for (int k : ids) { int t = on[k]; Mat fr = src.get(t), a = m.overlayAt(t, -1), b = m.overlayAt(t), c = m.overlayAt(t, 1); if (fr.empty() || a.empty() || b.empty() || c.empty()) continue; Mat o[3] = {a, b, c}, r = mixTime(fr, o, m.maskAt(t), m.W, m.H); ++n; hit += r.data != b.data; }
+    m.timeMix = n && hit >= .6 * n;
+}
 void measureBands(const string& video, Model& m) {
     vector<int> on; for (size_t i = 0; i < m.index.size(); ++i) if (m.index[i] >= 0 && m.gain[i] > 0.95f) on.push_back(int(i));
     if (on.size() < 4) return;
-    FrameSource src(video); vector<float> X[4], Y[4]; Mat mk = m.mask() > 0.99; cv::RNG rng(1);
+    FrameSource src(video); vector<float> X[2][4], Y[2][4]; Mat mk = m.mask() > 0.99; cv::RNG rng(1);
     for (int k : linspaceIdx(0, on.size() - 1.0, 14)) {
-        int t = on[k]; Mat fr = src.get(t), o = m.overlayAt(t); if (fr.empty() || o.empty()) continue;
-        Mat gv = f32(gray(fr)), x = gray(o) * m.alpha, l1, l2;
-        if (m.screen) { Mat f0 = 255 - (255 - gv) / cv::max(1 - x / 255, 0.05); x = x.mul(cv::min(cv::max(1 - blur(f0, 6) / 255, 0), 1)); }
-        auto a = bands(x, l1), b = bands(gv, l2);
-        for (int l = 0; l < 4; ++l) {
-            Mat mm = resizeTo(mk, a[l].size(), cv::INTER_NEAREST); int n = std::min<int>(20000, int(a[l].total()));
-            for (int i = 0; i < n; ++i) { int y = rng.uniform(0, mm.rows), xx = rng.uniform(0, mm.cols); if (mm.at<uchar>(y, xx)) { X[l].push_back(a[l].at<float>(y, xx)); Y[l].push_back(b[l].at<float>(y, xx)); } }
-        }
+        int t = on[k]; Mat fr = src.get(t), o = m.overlayAt(t); if (fr.empty() || o.empty()) continue; Mat yv, yo; cv::cvtColor(f32(fr), yv, cv::COLOR_BGR2YCrCb); cv::cvtColor(o, yo, cv::COLOR_BGR2YCrCb); vector<Mat> cv_, co; cv::split(yv, cv_); cv::split(yo, co); Mat scr;
+        if (m.screen) { Mat f0 = 255 - (255 - cv_[0]) / cv::max(1 - co[0] * (m.alpha / 255), 0.05); scr = cv::min(cv::max(1 - blur(f0, 6) / 255, 0), 1); }
+        for (int c = 0; c < 3; ++c) { Mat x = co[c] * m.alpha, l1, l2; if (m.screen) x = x.mul(scr); auto a = bands(x, l1), b = bands(cv_[c], l2);
+            for (int l = 0; l < 4; ++l) { Mat mm = resizeTo(mk, a[l].size(), cv::INTER_NEAREST); int n = std::min<int>(20000, int(a[l].total())); for (int i = 0; i < n; ++i) { int y = rng.uniform(0, mm.rows), xx = rng.uniform(0, mm.cols); if (mm.at<uchar>(y, xx)) { X[c > 0][l].push_back(a[l].at<float>(y, xx)); Y[c > 0][l].push_back(b[l].at<float>(y, xx)); } } } }
     }
-    for (int l = 0; l < 4; ++l) if (!X[l].empty()) m.band[l] = float(std::clamp(robustSlope(X[l], Y[l], 0.2), 0.05, 1.0));
+    for (int l = 0; l < 4; ++l) { if (!X[0][l].empty()) m.band[l] = float(std::clamp(robustSlope(X[0][l], Y[0][l], 0.2), 0.05, 1.0)); if (!X[1][l].empty()) m.bandC[l] = float(std::clamp(robustSlope(X[1][l], Y[1][l], 0.2), 0.0, 1.0)); }
 }
 }  // namespace eng

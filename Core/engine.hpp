@@ -60,9 +60,12 @@ struct Model {
     cv::Matx23d M{1, 0, 0, 0, 1, 0};
     bool flip = false, screen = false, adaptive = false;
     cv::Matx33f color = cv::Matx33f::eye();
-    float band[4] = {1, 1, 1, 1};
+    float band[4] = {1, 1, 1, 1}, bandC[4] = {1, 1, 1, 1};   // Helligkeit / Farbe
+    cv::Matx<float, 3, 5> tone;                    // Farbfilter des Overlays: o, o², o³, Helligkeit, fix
+    bool hasTone = false, timeMix = false, moving = false;
     std::vector<cv::Matx23d> warps;
     cv::Mat refMask;                               // Transparenz eines Referenzbildes (32F, Overlaygröße)
+    cv::Rect region;                               // Inhalt liegt nur in diesem Fenster (leer = ganzes Bild)
     // Standbild-Schätzung
     cv::Mat C;                                     // 32FC3 = a*O
     // Beschreibung
@@ -78,7 +81,8 @@ struct Model {
     bool exportable() const { return kind == "schleife" || kind == "gemeinsam"; }
 
     cv::Mat mask();
-    cv::Mat overlayAt(int i);                                      // 32FC3 oder leer
+    cv::Mat maskAt(int i);
+    cv::Mat overlayAt(int i, int off = 0);                         // 32FC3 oder leer
 private:
     cv::Mat mask_, edge_;
     std::vector<cv::Mat> inner_;

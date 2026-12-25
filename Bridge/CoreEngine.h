@@ -8,7 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface ClipResult : NSObject
-@property (nonatomic) BOOL ok, exportable, approximate;
+@property (nonatomic) BOOL ok, exportable, approximate, windowed;
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic) float alpha;
 @end
@@ -30,9 +30,9 @@ typedef void (^ProgressBlock)(double fraction, NSString *message);
                                                        error:(NSError **)error;
 /// view: 0 Ergebnis, 1 Original, 2 Overlay. alpha < 0: Schätzung verwenden
 - (nullable UIImage *)preview:(NSString *)path frame:(NSInteger)frame view:(NSInteger)view
-                        alpha:(float)alpha strength:(float)strength denoise:(float)denoise;
+                        alpha:(float)alpha strength:(float)strength denoise:(float)denoise crop:(BOOL)crop;
 - (BOOL)exportVideo:(NSString *)path to:(NSString *)dst alpha:(float)alpha strength:(float)strength
-            denoise:(float)denoise progress:(ProgressBlock)progress error:(NSError **)error;
+            denoise:(float)denoise crop:(BOOL)crop progress:(ProgressBlock)progress error:(NSError **)error;
 - (BOOL)exportLayer:(NSString *)path to:(NSString *)dst progress:(ProgressBlock)progress error:(NSError **)error;
 - (void)forget:(NSString *)path;
 @end
