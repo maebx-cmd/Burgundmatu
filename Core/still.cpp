@@ -1,5 +1,6 @@
 #include <mutex>
 #include "util.hpp"
+#include <numeric>
 #include "pocketfft_hdronly.h"
 
 namespace eng {
@@ -72,10 +73,10 @@ vector<Edge> edgeList(const Mat& M, int dir, int from, int to, int y0, int y1) {
 }
 int sharpest(const Mat& M, int p, int y0, int y1) { double sh = -1; int o = p; for (int x = std::max(1, p - 4); x <= std::min(M.cols - 1, p + 4); ++x) { double s = 0; for (int y = y0; y < y1; ++y) for (int c = 0; c < 3; ++c) s += std::min(std::abs(M.at<cv::Vec3f>(y, x)[c] - M.at<cv::Vec3f>(y, x - 1)[c]), 12.f); if (s > sh) { sh = s; o = x; } } return o; }
 // bestes Kantenpaar je k; gegenüberliegende Kanten im gleichen Randabstand zählen mehr und dürfen schwächer sein
-double bestPair(const vector<Edge>& A, const vector<Edge>& B, int size, int q, Edge& a, Edge& b) {
+double bestPair(const vector<Edge>& A, const vector<Edge>& B, int size, int q, bool clear, Edge& a, Edge& b) {
     auto sc = [&](const Edge& e) { return e.gain(q) * e.sh; };
     double bs = 0; a = b = Edge(); for (int s = 0; s < 2; ++s) for (auto& e : s ? B : A) if (e.w >= 1 && e.free && e.null > 1.5 && e.sh >= .8 && e.cost[q] < .6 * e.null && e.rho > .5 && .5 * sc(e) > bs) { bs = .5 * sc(e); a = b = Edge(); (s ? b : a) = e; (s ? b : a).ok = true; }
-    for (auto& e : A) if (e.w > 0 && e.sh >= .45 && e.null > .8 && e.cost[q] < .85 * e.null) for (auto& f : B) if (std::abs(e.pos - (size - f.pos)) <= 3 && f.w > 0 && f.sh >= .45 && f.null > .8 && f.cost[q] < .85 * f.null && e.sh + f.sh >= 1.15) { double s = 1.3 * (sc(e) + sc(f)); if (s > bs) { bs = s; a = e; b = f; a.ok = b.ok = true; } }
+    for (auto& e : A) if (e.w > 0 && e.sh >= .45 && e.null > .8 && e.cost[q] < .85 * e.null) for (auto& f : B) if (std::abs(e.pos - (size - f.pos)) <= 3 && f.w > 0 && f.sh >= .45 && f.null > .8 && f.cost[q] < .85 * f.null && e.sh + f.sh >= (e.w + f.w < 1.2 && !clear ? 1.35 : 1.15)) { double s = 1.3 * (sc(e) + sc(f)); if (s > bs) { bs = s; a = e; b = f; a.ok = b.ok = true; } }
     return bs;
 }
 Win findWin(const RawFrames& F, const vector<int>& sel, const Mat& med) {
@@ -87,11 +88,13 @@ Win findWin(const RawFrames& F, const vector<int>& sel, const Mat& med) {
     // Außerhalb darf sich nichts bewegen; bewegt sich der Inhalt bis an die Linie heran, zählt sie mehr
     auto rate = [&](vector<Edge>& l, bool cols, bool low, double f, int lim) { vector<double> m, h; int n = cols ? z.width : z.height; for (int i = 0; i < n; ++i) { Mat q = cols ? A.col(i) : A.row(i); m.push_back(cv::mean(q)[0]); h.push_back(double(cv::countNonZero(cols ? on.col(i) : on.row(i))) / q.total()); } for (auto& e : l) { int p = std::clamp(int(std::lround(e.pos / f)), 1, n - 1), g = std::max(2, n / 60); double o = 0, in = 0, near = 0, far = 0; int co = 0, ci = 0; for (int i = 0; i < n; ++i) { bool out = low ? i < p - 1 : i > p; if (out) { o += m[i]; ++co; } else { in += m[i]; ++ci; } if (low ? i < p - 2 : i > p + 1) far = std::max(far, h[i]); if (low ? (i >= p && i < p + g) : (i < p && i >= p - g)) near = std::max(near, h[i]); } o /= std::max(1, co); in /= std::max(1, ci); e.w = !clear ? .5 : far > .04 || o > .65 * in ? 0 : near > .03 ? 1 : .5; e.free = low ? e.pos <= lim : e.pos >= lim; } };
     rate(L, true, true, fx, X0 + px); rate(R, true, false, fx, X1 - px); rate(O, false, true, fy, Y0 + py); rate(U, false, false, fy, Y1 - py);
-    vector<double> sc(KN, 0); double bs = 0; int bq = -1; for (int q = 1; q < KN; ++q) { Edge e[4]; sc[q] = bestPair(L, R, W, q, e[0], e[1]) + bestPair(O, U, H, q, e[2], e[3]); if (sc[q] > bs) { bs = sc[q]; bq = q; for (int i = 0; i < 4; ++i) w.e[i] = e[i]; } }
+    vector<double> sc(KN, 0); double bs = 0; int bq = -1; for (int q = 1; q < KN; ++q) { Edge e[4]; sc[q] = bestPair(L, R, W, q, clear, e[0], e[1]) + bestPair(O, U, H, q, clear, e[2], e[3]); if (sc[q] > bs) { bs = sc[q]; bq = q; for (int i = 0; i < 4; ++i) w.e[i] = e[i]; } }
     if (bq < 0 || bs < 1.2) { for (auto& e : w.e) e.ok = false; return w; } w.any = true; w.k = kOf(bq);
     // Feine Zeichnung und Inhaltskanten drücken k nur nach unten: der größte Wert der guten Kanten gilt
     double kb = 0; for (auto& e : w.e) if (e.ok) { auto& c = e.cost; int q = 1; for (int i = 2; i < KN; ++i) if (c[i] < c[q]) q = i; double k = kOf(q); if (q > 1 && q < KN - 1) { double a = c[q - 1], b = c[q], d = c[q + 1], u = a - 2 * b + d; if (u > 1e-6) k += .05 * std::clamp(.5 * (a - d) / u, -.5, .5); } if (c[q] < .78 * e.null) kb = std::max(kb, k); }
     w.k = kb > .96 ? 1 : kb > 0 ? kb : w.k;
+    // Die Deckkraft ist nur messbar, wenn über eine Kante genug Zeichnung des Fotos läuft; sonst lieber kein Fenster als ein falsches
+    if (w.k < 1) { bool inf = false; for (auto& e : w.e) inf |= e.ok && e.en > 2.5 && e.rho > .5 && e.sh >= .6; if (!inf || w.k < .36) { for (auto& e : w.e) e.ok = false; w.any = false; return w; } }
     for (int i = 0; i < 4; ++i) if (w.e[i].ok) w.e[i].pos = i < 2 ? sharpest(med, w.e[i].pos, Y0, Y1) : sharpest(tr, w.e[i].pos, X0, X1);
     int a = w.e[0].ok ? w.e[0].pos : 0, b = w.e[1].ok ? w.e[1].pos : W, d = w.e[2].ok ? w.e[2].pos : 0, e = w.e[3].ok ? w.e[3].pos : H; if (b - a < W / 6 || e - d < H / 6) { Win n; n.r = {0, 0, W, H}; return n; } w.r = {a, d, b - a, e - d}; return w;
 }
@@ -109,8 +112,17 @@ Mat medianImage(const RawFrames& F, const vector<int>& sel) {
 }
 }  // namespace
 
+// Welche Clips tragen wirklich dasselbe Bild? Verglichen wird die Zeichnung, die über den ganzen Clip stehen bleibt
+static vector<vector<string>> sameStill(const vector<string>& vs, const Ctx& c) {
+    int n = int(vs.size()); if (n < 2) return {vs}; vector<Mat> D(n), R(n);
+    for (int i = 0; i < n; ++i) { auto q = probeVideo(vs[i]); double k = 200.0 / std::max(q.w, q.h); Size z(std::max(16, int(std::lround(q.w * k))), std::max(16, int(std::lround(q.h * k)))); auto ids = linspaceIdx(0, std::max(0, q.frames - 1), 24); uniq(ids); RawFrames F(int(ids.size()) + 1, z.height, z.width); auto rd = openReader(vs[i]); Mat fr; int t = 0; size_t j = 0; while (j < ids.size() && rd->grab()) { c.check(); if (t++ != ids[j]) continue; ++j; if (!rd->retrieve(fr)) break; F.add(resizeTo(fr, z)); } if (F.T < 3) continue; vector<int> sel(F.T); std::iota(sel.begin(), sel.end(), 0); Mat y = gray(medianImage(F, sel)); D[i] = detail(y); R[i] = y - blur(y, 3); c(double(i + 1) / n, "Vergleiche die Clips …"); }
+    vector<int> g(n); std::iota(g.begin(), g.end(), 0); for (int i = 0; i < n; ++i) for (int j = 0; j < i; ++j) if (!D[i].empty() && D[i].size() == D[j].size()) { double ni = cv::norm(D[i]) + 1e-6, nj = cv::norm(D[j]) + 1e-6, r = D[i].dot(D[j]) / (ni * nj), x = R[i].dot(R[j]), q = x > 0 ? std::sqrt(R[i].dot(R[i]) / (R[j].dot(R[j]) + 1e-6)) : 99; q = std::max(q, 1 / std::max(q, 1e-3)); if (r > .55 && q < 1.32) {   // gleiche Zeichnung und gleiche Stärke
+                 int a = g[i], b = g[j]; for (int& x : g) if (x == a) x = b; } }
+    vector<vector<string>> o; for (int k = 0; k < n; ++k) { vector<string> m; for (int i = 0; i < n; ++i) if (g[i] == k) m.push_back(vs[i]); if (!m.empty()) o.push_back(m); } return o;
+}
+
 std::shared_ptr<Model> estimateStill(const vector<string>& vids, int nF, const Ctx& c) {
-    vector<VideoInfo> inf; int tot = 0; for (auto& v : vids) { inf.push_back(probeVideo(v)); tot += std::max(1, inf.back().frames); } int W = inf[0].w, H = inf[0].h; RawFrames F(nF + 8 * int(vids.size()) + 8, H, W); int dn = 0; for (int pass = 0; pass < 2 && F.T < 10; ++pass) { F.T = 0; dn = 0;
+    vector<VideoInfo> inf; int tot = 0; for (auto& v : vids) { inf.push_back(probeVideo(v)); tot += std::max(1, inf.back().frames); } int W = inf[0].w, H = inf[0].h; RawFrames F(nF + 8 * int(vids.size()) + 8, H, W); int dn = 0; bool calm = false; for (int pass = 0; pass < 2 && F.T < 10; ++pass) { F.T = 0; dn = 0; calm = pass > 0;
     for (size_t i = 0; i < vids.size(); ++i) { int n = std::max(8, int(std::lround(double(nF) * inf[i].frames / tot))); auto ids = linspaceIdx(0, std::max(0, inf[i].frames - 1), int(n * 1.3)); uniq(ids); auto rd = openReader(vids[i]); Mat fr, last; int t = 0, tk = 0; size_t k = 0; while (k < ids.size() && tk < n && rd->grab()) { if (t++ != ids[k]) { ++dn; continue; } ++k; if (++dn % 20 == 0) c.check(); if (!rd->retrieve(fr)) break; c(std::min(.44, .45 * dn / tot), "Lies Frames …"); Mat s = f32(resizeTo(fr, Size(64, 36))); if (!last.empty() && cv::norm(s, last, cv::NORM_L1) / (64 * 36 * 3) < (pass ? 0 : 2)) continue; last = s; F.add(fr); ++tk; } } }
     if (F.T < 10) throw NotFound("Zu wenige unterschiedliche Frames gefunden.");
     c(.46, "Prüfe, wo das Overlay zu sehen ist …"); auto sel = selectFrames(F); int T = int(sel.size()); c.check(); Mat med = medianImage(F, sel); Win win = findWin(F, sel, med); c.check(); c(.5, "Trenne Overlay-Kanten von Bildinhalt …"); Mat gx, gy, sx, sy, lo, hi; robustGrad([&](int t, int y) { return F.row(sel[t], y); }, T, H, W, gx, gy, sx, sy, &lo, &hi); c.check(); c(.8, "Setze Overlay zusammen …");
@@ -120,7 +132,7 @@ std::shared_ptr<Model> estimateStill(const vector<string>& vids, int nF, const C
         Mat L = blur(lo - Cg, 1.5), U = blur(hi - Cg, 1.5); double ql[3], qh[3], rm = 0; for (int k = 0; k < 3; ++k) { vector<float> p, q; for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) if (fr.at<uchar>(y, x)) { p.push_back(L.at<cv::Vec3f>(y, x)[k]); q.push_back(U.at<cv::Vec3f>(y, x)[k]); } ql[k] = quantile(p, .01); qh[k] = quantile(q, .99); rm = std::max(rm, qh[k] - ql[k]); }
         a = std::clamp(1 - rm / 255, 0.0, .95); double cap = alphaCap(Cg); if (a > cap + .1) a = cap; cv::Scalar k; for (int j = 0; j < 3; ++j) { double f = std::pow(std::clamp((qh[j] - ql[j]) / std::max(rm, 1e-6), 0.0, 1.0), 4), w = .5 * f + .75 * (1 - f); k[j] = w * ql[j] + (1 - w) * (qh[j] - (1 - a) * 255); } C = Cg + k; double fl = alphaFloor(C); if (fl > a + .02) a = fl; c(.92, "Glätte Overlay-Flächen …"); C = l0smooth(C, 3 * .0015 * 255 * 255 * .25, c);
     } else {
-        m->kind = "foto"; Mat eg = blur(gx.mul(gx) + gy.mul(gy), .7), s2 = blur((sx.mul(sx) + sy.mul(sy)) * (1.2533 * 1.2533 / te) + cv::Scalar::all(.25), 1), w = eg / (eg + s2); Mat Cg = poisson3(gx.mul(w), gy.mul(w)), sp = hi - lo; Mat ss = blur(maxc(sp), std::max(3.0, W / 200.0)); vector<float> v((float*)ss.datastart, (float*)ss.dataend); a = std::clamp(1 - quantile(v, .98) / 250.0, 0.0, .95); if (a > .75) a = .75 + .5 * (a - .75);   // kleine Schwankung heißt meist ruhiger Inhalt, nicht volle Deckkraft
+        m->kind = "foto"; Mat eg = blur(gx.mul(gx) + gy.mul(gy), .7), s2 = blur((sx.mul(sx) + sy.mul(sy)) * (1.2533 * 1.2533 / te) + cv::Scalar::all(.25), 1), w = eg / (eg + s2); Mat Cg = poisson3(gx.mul(w), gy.mul(w)), sp = hi - lo; Mat ss = blur(maxc(sp), std::max(3.0, W / 200.0)); vector<float> v((float*)ss.datastart, (float*)ss.dataend); a = std::clamp(1 - quantile(v, .98) / 250.0, 0.0, .95); if (calm && a > .75) a = .75 + .5 * (a - .75); else if (a > .88) a = .88 + .3 * (a - .88);   // kleine Schwankung heißt meist ruhiger Inhalt, nicht volle Deckkraft
         double sig = std::max(8.0, W / 6.0);
         auto build = [&](double al) { double om = 1 - al; Mat D = 0.5 * (lo + hi) - cv::Scalar::all(.5 * om * (8 + 247)) - Cg, f = clip(sp / std::max(om * 250, 1.0), 0, 1); f = f.mul(f); f = f.mul(f); Mat wd = blurBig(f.mul(D), sig), ww = blurBig(f, sig); cv::Scalar nu = cv::sum(f.mul(D)), de = cv::sum(f), gl; for (int j = 0; j < 3; ++j) gl[j] = nu[j] / std::max(de[j], 1e-6); Mat lam = clip(ww / .05, 0, 1), loc = wd / cv::max(ww, 1e-6), G(H, W, CV_32FC3, gl); Mat Cw = Cg + lam.mul(loc) + (cv::Scalar::all(1) - lam).mul(G); Mat x = (lo - Cw) / om, y = (hi - Cw) / om; vector<float> p((float*)x.datastart, (float*)x.dataend), q((float*)y.datastart, (float*)y.dataend); bool uu = quantile(p, .1) < 25, ul = quantile(q, .9) > 230; if (!uu && !ul) return Cw; return Mat(Cg + envelope(lo - Cg, hi - cv::Scalar::all(om * 255) - Cg, sig, uu, ul)); };
         C = build(a); for (int i = 0; i < 3; ++i) { double cap = alphaCap(C); if (cap >= a - .1) break; a = cap; C = build(a); } for (int i = 0; i < 3; ++i) { double fl = alphaFloor(C); if (fl <= a + .02) break; a = fl; C = build(a); }
@@ -128,9 +140,9 @@ std::shared_ptr<Model> estimateStill(const vector<string>& vids, int nF, const C
     if (win.any) {                                   // Deckkraft und Grundhelligkeit aus der Fensterkante
         m->kind = "foto"; Mat g3 = gx, h3 = gy, eg = blur(gx.mul(gx) + gy.mul(gy), .7), s2 = blur((sx.mul(sx) + sy.mul(sy)) * (1.2533 * 1.2533 / te) + cv::Scalar::all(.25), 1), wt = eg / (eg + s2); Mat Cg = poisson3(gx.mul(wt), gy.mul(wt)); Mat sp = hi - lo, ss = blur(maxc(sp)(win.r), 3); vector<float> v; for (int y = 0; y < ss.rows; ++y) v.insert(v.end(), ss.ptr<float>(y), ss.ptr<float>(y) + ss.cols); double mx = 1 - quantile(v, .98) / 262.0;
         a = win.k < 1 ? std::min(win.k, mx + .03) : std::min(mx, .75 + .4 * std::max(0.0, mx - .75)); a = std::clamp(a, .05, .93); Win w2 = win; if (win.k < 1) w2.k = a;
-        Mat Ci = Cg(win.r) + levelFromEdges(Cg, med, w2), l = lo(win.r), u = hi(win.r) - cv::Scalar::all((1 - a) * 255); for (int i = 0; i < 4; ++i) { Mat over = cv::max(Ci - l, 0), under = cv::max(u - Ci, 0); Ci = Ci - blurBig(over, 6) * 1.3 + blurBig(under, 6) * 1.3; } C = win.k < 1 ? Mat(med * a) : med.clone(); Ci.copyTo(C(win.r)); m->region = win.r;
+        Mat Ci = Cg(win.r) + levelFromEdges(Cg, med, w2), l = lo(win.r), u = hi(win.r) - cv::Scalar::all((1 - a) * 255); for (int i = 0; i < 4; ++i) { Mat over = cv::max(Ci - l, 0), under = cv::max(u - Ci, 0); Ci = Ci - blurBig(over, 30) * 1.3 + blurBig(under, 30) * 1.3; } C = win.k < 1 ? Mat(med * a) : med.clone(); Ci.copyTo(C(win.r)); m->region = win.r;
     }
-    C = cv::max(C, 0); C = cv::min(C, a > .6 ? 250.0 : a * 255); if (a > .6) for (int i = 0; i < 2; ++i) C -= blur(Mat(cv::max(Mat(C - lo - cv::Scalar::all(2)), 0)), 2.5) * 1.2; else C = cv::min(C, Mat(lo + cv::Scalar::all(2))); m->C = C; m->alpha = float(a); m->base = cv::min(cv::max(Mat(blurBig(med - C, std::max(4.0, W / 40.0)) / (1 - a)), 0), 255);
+    C = cv::max(C, 0); bool soft = a > .6 && (win.any || calm); C = cv::min(C, soft ? 250.0 : a * 255); if (soft) for (int i = 0; i < 2; ++i) C -= blur(Mat(cv::max(Mat(C - lo - cv::Scalar::all(2)), 0)), 2.5) * 1.2; else C = cv::min(C, Mat(lo + cv::Scalar::all(2))); m->C = C; m->alpha = float(a); if (soft || win.any || calm) m->base = cv::min(cv::max(Mat(blurBig(med - C, std::max(4.0, W / 40.0)) / (1 - a)), 0), 255);
     { vector<Mat> fr; auto ix = linspaceIdx(0, T - 1.0, 24); uniq(ix); for (int i : ix) fr.push_back(F.at(sel[i])); measureNoise(fr, *m); }
     c(1, "Fertig"); return m;
 }
@@ -154,7 +166,10 @@ Result analyse(const vector<string>& vids, const string& ref, bool refImg, const
     std::map<string, vector<string>> gr; for (auto& v : vids) { auto q = probeVideo(v); gr[joint ? std::to_string(q.w) + "x" + std::to_string(q.h) : v].push_back(v); } int gi = 0, G = int(gr.size());
     for (auto& [key, vs] : gr) {
         auto b = c.sub(double(gi) / G, (gi + 1.0) / G); ++gi; double half = 0; std::map<string, float> notes; vector<string> rest = vs;
-        try { if (kind != Kind::Still) { half = .6; blind(vs, kind, b.sub(0, half), r, notes); rest.clear(); for (auto& v : vs) if (!r.models.count(v)) rest.push_back(v); } if (rest.empty()) continue; auto m = estimateStill(rest, 120, b.sub(half, 1)); for (auto& v : rest) { auto it = notes.find(v); if (it != notes.end() && it->second > .085f && it->second < .45f) m->unsure = true; } for (auto& v : rest) r.models[v] = gateStill(v, m, b.sub(1, 1)); } catch (NotFound& e) { for (auto& v : rest) if (!r.models.count(v)) r.errors[v] = e.what(); }
+        try { if (kind != Kind::Still) { half = .6; blind(vs, kind, b.sub(0, half), r, notes); rest.clear(); for (auto& v : vs) if (!r.models.count(v)) rest.push_back(v); } if (rest.empty()) continue; auto one = [&](const vector<string>& w, const Ctx& p) {
+                try { auto m = estimateStill(w, 120, p); if (w.size() > 1 && !m->region.empty()) { for (size_t i = 0; i < w.size(); ++i) try { auto q = estimateStill({w[i]}, 120, p); r.models[w[i]] = gateStill(w[i], q, p.sub(1, 1)); } catch (NotFound& e) { r.errors[w[i]] = e.what(); } return; }   // Fenster liegt je Clip woanders
+                    for (auto& v : w) { auto it = notes.find(v); auto q = gateStill(v, m, p.sub(1, 1)); if (it != notes.end() && it->second > .085f && it->second < .45f) q->unsure = true; r.models[v] = q; } } catch (NotFound& e) { for (auto& v : w) r.errors[v] = e.what(); } };
+            auto gs = sameStill(rest, b.sub(half, half + .05 * (1 - half))); double p0 = half + .05 * (1 - half); for (size_t i = 0; i < gs.size(); ++i) one(gs[i], b.sub(p0 + (1 - p0) * i / gs.size(), p0 + (1 - p0) * (i + 1) / gs.size())); } catch (NotFound& e) { for (auto& v : rest) if (!r.models.count(v)) r.errors[v] = e.what(); }
     }
     return r;
 }
